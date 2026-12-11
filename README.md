@@ -83,8 +83,11 @@ yet, so omamutt walks you through it:
   offers to restart the agent (`gpgconf --kill agent`) and retry; if that
   still fails (e.g. the `/usr/bin/pinentry` wrapper picks a GUI backend
   whenever `$DISPLAY` is set, even when no display is reachable from the
-  session), it offers to fall back to `pinentry-curses` in
-  `gpg-agent.conf` (backed up first) and retry again.
+  session, or `pinentry-emacs` is configured without a running Emacs
+  pinentry server), it offers to fall back to `pinentry-curses` in
+  `gpg-agent.conf` (backed up first), probes it with an Assuan handshake,
+  and retries generation only if the probe succeeds. Generation runs with
+  a sane `TERM` (`dumb`/unset is upgraded for the subprocess).
 
 Manual equivalent:
 

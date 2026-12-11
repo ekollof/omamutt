@@ -1056,8 +1056,54 @@ PINENTRY_HINT = (
     "without one (`gpg: agent_genkey failed: No pinentry`). Install one:\n"
     "  sudo pacman -S pinentry     # curses dialog by default (works over ssh/tmux);\n"
     "                              # the same package ships gtk/qt/gnome3 variants\n"
-    "…or just run ./install.sh, which installs pinentry automatically."
+    "…or just run ./install.sh, which installs pinentry automatically.\n"
+    "If a pinentry binary exists but the agent still cannot launch it, restart "
+    "the agent so it re-reads its configuration:\n"
+    "  gpgconf --kill agent        # or: systemctl --user restart gpg-agent"
 )
+
+
+def _genkey_env():
+    """Env for gpg/pinentry subprocesses: pinentry-curses needs a sane TERM."""
+    env = dict(os.environ)
+    if not env.get("TERM") or env["TERM"] == "dumb":
+        env["TERM"] = "xterm-256color"
+    return env
+
+
+def _run_genkey() -> int:
+    return subprocess.run(["gpg", "--full-generate-key"],
+                          env=_genkey_env()).returncode
+
+
+def _probe_pinentry(prog: str):
+    """Assuan handshake probe: launch `prog`, send BYE, expect an OK greeting.
+
+    Returns (ok, detail). Curses pinentry opens /dev/tty for its UI, so this
+    needs a controlling terminal with a sane TERM (see _genkey_env); GUI
+    variants fail here when no display is reachable — exactly the failure
+    mode that makes the agent report a bare "No pinentry".
+    """
+    try:
+        p = subprocess.run([prog], input="BYE\n", capture_output=True,
+                           text=True, timeout=5, env=_genkey_env())
+        out = (p.stdout or "").splitlines()
+        detail = out[0] if out else (
+            (p.stderr or "").strip().splitlines() or [f"exit {p.returncode}"])[-1]
+        return (p.returncode == 0 and bool(out) and out[0].startswith("OK")), detail
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+
+
+def _tty_facts() -> str:
+    try:
+        fd = os.open("/dev/tty", os.O_RDONLY)
+        os.close(fd)
+        tty_ok = "yes"
+    except OSError:
+        tty_ok = "no"
+    return (f"TERM={os.environ.get('TERM') or '(unset)'}; "
+            f"controlling tty: {tty_ok}")
 
 
 def do_setup_pass(args) -> bool:
@@ -1086,7 +1132,7 @@ def do_setup_pass(args) -> bool:
             return False
         print("Running `gpg --full-generate-key` — follow its prompts "
               "(a passphrase is recommended; pass caches it via gpg-agent).")
-        if subprocess.run(["gpg", "--full-generate-key"]).returncode != 0:
+        if _run_genkey() != 0:
             if _retry_genkey_after_agent_restart(args, interactive) != 0:
                 print(PASS_SETUP_MANUAL)
                 return False
@@ -1169,17 +1215,20 @@ def _switch_agent_to_curses_pinentry() -> bool:
     return True
 
 
+GUI_PINENTRY_MARKERS = ("gtk", "qt", "gnome", "bemenu")
+
+
 def _retry_genkey_after_agent_restart(args, interactive) -> int:
     """Diagnose a failed key generation and offer agent-restart / curses retries.
 
     Covers the false-positive case: a pinentry binary exists on PATH (so the
     pre-flight passed) but the running gpg-agent still cannot launch its
     configured/default pinentry — e.g. the agent was started before pinentry
-    was installed (stale state), `pinentry-program` in gpg-agent.conf points
-    at a missing or GUI-only binary (GUI variants need $DISPLAY; the curses
-    default works everywhere, incl. ssh/tmux), the /usr/bin/pinentry wrapper
-    picks a GUI backend that cannot open the display, or the agent's
-    compiled-in default pinentry path does not exist on this system.
+    was installed (stale state), `pinentry-program` points at pinentry-emacs
+    (needs a running Emacs pinentry server) or a GUI binary with no reachable
+    display, the /usr/bin/pinentry wrapper picks a GUI backend that cannot
+    open the display, or the agent's compiled-in default pinentry path does
+    not exist on this system.
     """
     print("Key generation failed (see the gpg error above).")
     if not _pinentry_available():
@@ -1187,39 +1236,61 @@ def _retry_genkey_after_agent_restart(args, interactive) -> int:
         return 1
     variants = [c for c in PINENTRY_CANDIDATES if shutil.which(c)]
     configured = _conf_pinentry_program()
-    display = ("set" if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-               else "unset")
+    conf_name = Path(configured).name if configured else ""
+    display_set = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    is_emacs = conf_name.startswith("pinentry-emacs")
+    is_gui = any(m in conf_name for m in GUI_PINENTRY_MARKERS)
     print("A pinentry program exists (" + ", ".join(variants) + "), so gpg-agent "
           "probably could not use it. Common causes: the agent was started before "
           "pinentry was installed (stale state), `pinentry-program` in "
           "~/.gnupg/gpg-agent.conf points at a missing/GUI binary (GUI variants "
-          "need a reachable display), the pinentry wrapper picks a GUI backend "
+          "need a reachable display), pinentry-emacs is configured but no Emacs "
+          "pinentry server is running, the pinentry wrapper picks a GUI backend "
           "that cannot open the display, or the agent's compiled-in default "
           "pinentry path does not exist on this system.\n"
           f"  configured pinentry-program: {configured or '(agent default)'}; "
-          f"$DISPLAY/$WAYLAND_DISPLAY: {display}")
-    print("Remedy 1: restart the agent so it re-reads its configuration:\n"
-          "  gpgconf --kill agent")
-    if interactive and (args.yes or prompt_yn(
-            "Restart gpg-agent and retry key generation?", True)):
-        subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
-        print("Retrying `gpg --full-generate-key` ...")
-        if subprocess.run(["gpg", "--full-generate-key"]).returncode == 0:
-            return 0
-        print("Still failing after the agent restart — trying the curses pinentry "
-              "as a fallback (works in any terminal, no display needed).")
-    else:
-        print(PINENTRY_HINT)
-        return 1
+          f"$DISPLAY/$WAYLAND_DISPLAY: {'set' if display_set else 'unset'}; "
+          f"{_tty_facts()}")
+    if is_emacs:
+        print("Note: pinentry-emacs requires a running Emacs with the pinentry "
+              "server (M-x pinentry-start, or an Emacs daemon); in a plain "
+              "terminal the agent reports a bare \"No pinentry\". "
+              "A restart cannot fix that — going straight to the curses fallback.")
+    do_restart_retry = not is_emacs and not (is_gui and not display_set)
+    if do_restart_retry:
+        print("Remedy 1: restart the agent so it re-reads its configuration:\n"
+              "  gpgconf --kill agent")
+        if interactive and (args.yes or prompt_yn(
+                "Restart gpg-agent and retry key generation?", True)):
+            subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
+            print("Retrying `gpg --full-generate-key` ...")
+            if _run_genkey() == 0:
+                return 0
+            print("Still failing after the agent restart — trying the curses pinentry "
+                  "as a fallback (works in any terminal, no display needed).")
+        else:
+            print(PINENTRY_HINT)
+            return 1
     curses = shutil.which("pinentry-curses")
-    if curses and (configured is None or Path(configured).name != "pinentry-curses"):
+    if curses and conf_name != "pinentry-curses":
         print(f"Remedy 2: point gpg-agent at {curses} in gpg-agent.conf "
               f"(backed up first), restart the agent, and retry.")
         if interactive and (args.yes or prompt_yn(
                 "Switch gpg-agent to pinentry-curses and retry?", True)):
             if _switch_agent_to_curses_pinentry():
+                ok, detail = _probe_pinentry(curses)
+                if not ok:
+                    print(f"Probe of {curses} failed ({detail}). Curses pinentry "
+                          f"needs a controlling terminal with a usable TERM — "
+                          f"facts: {_tty_facts()}; "
+                          f"$DISPLAY/$WAYLAND_DISPLAY: "
+                          f"{'set' if display_set else 'unset'}. "
+                          f"Re-run setup-pass from a real terminal "
+                          f"(e.g. TERM=xterm-256color mutt-account setup-pass), "
+                          f"or set a passphrase-less key type in gpg's prompts.")
+                    return 1
                 print("Retrying `gpg --full-generate-key` ...")
-                return subprocess.run(["gpg", "--full-generate-key"]).returncode
+                return _run_genkey()
     print(PINENTRY_HINT)
     return 1
 

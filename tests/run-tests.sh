@@ -727,7 +727,7 @@ export GPG_LOG="$BASE/gpg5.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
 printf '# agent config\npinentry-program /usr/bin/pinentry-gtk\ndefault-cache-ttl 3600\n' \
     > "$HOME/.gnupg/gpg-agent.conf"
 "$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install L failed"
-PTY_INPUT='y|y|y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
+DISPLAY=:0 PTY_INPUT='y|y|y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
     >"$BASE/setup-curses.out" 2>&1
 assert_rc 0 "$?" "setup-pass recovers via curses pinentry fallback"
 assert_contains "$BASE/setup-curses.out" 'curses pinentry as a fallback' "curses fallback explained"
@@ -740,6 +740,51 @@ ls "$HOME"/.gnupg/gpg-agent.conf.bak.* >/dev/null 2>&1 \
 gen_count="$(grep -c 'full-generate-key' "$GPG_LOG")"
 [ "$gen_count" = 3 ] && ok "generation attempted, restarted-retry, curses-retry" || fail "generation attempts = $gen_count (want 3)"
 assert_exists "$HOME/.password-store/.gpg-id" "pass initialized after curses fallback"
+
+say "E6: pinentry-emacs configured + TERM=dumb → curses fallback (no restart retry)"
+setup_home "$BASE/homeM"
+MUTT="$HOME/.config/mutt"
+mkdir -p "$BASE/stubbin6" "$HOME/.gnupg"
+cat > "$BASE/stubbin6/gpg" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg $* TERM=$TERM" >> "$GPG_LOG"
+for a in "$@"; do
+    case "$a" in
+        --list-secret-keys)
+            if [ -f "$HOME/.gnupg/.test-key-generated" ]; then
+                printf 'sec:u:255:22:ABCD1234EFGH5678:1700000000::u:::scESK::::::23::0:\n'
+                printf 'fpr:::::::::ABCDEF0123456789ABCDEF0123456789ABCD1234:\n'
+                printf 'uid:u::::1700000000::X923456789::Alice Example <alice@example.com>::::::::::\n'
+            fi
+            exit 0 ;;
+        --full-generate-key|--quick-generate-key)
+            if [ "$TERM" != "dumb" ] && grep -q 'pinentry-program.*pinentry-curses' "$HOME/.gnupg/gpg-agent.conf" 2>/dev/null; then
+                touch "$HOME/.gnupg/.test-key-generated"; exit 0
+            fi
+            echo "gpg: agent_genkey failed: No pinentry" >&2
+            echo "Key generation failed: No pinentry" >&2
+            exit 2 ;;
+    esac
+done
+exit 0
+EOF
+printf '#!/usr/bin/env bash\necho "gpgconf $*" >> "$GPG_LOG"\nexit 0\n' > "$BASE/stubbin6/gpgconf"
+chmod +x "$BASE/stubbin6/gpg" "$BASE/stubbin6/gpgconf"
+export PATH="$BASE/stubbin6:$PATH"
+export GPG_LOG="$BASE/gpg6.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
+printf 'pinentry-program /usr/bin/pinentry-emacs\n' > "$HOME/.gnupg/gpg-agent.conf"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install M failed"
+TERM=dumb PTY_INPUT='y|y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
+    >"$BASE/setup-emacs.out" 2>&1
+assert_rc 0 "$?" "setup-pass recovers from pinentry-emacs + TERM=dumb"
+assert_contains "$BASE/setup-emacs.out" 'pinentry-emacs requires a running Emacs' "emacs cause explained"
+assert_not_contains "$BASE/setup-emacs.out" 'Restart gpg-agent and retry' "pointless restart-retry skipped for emacs"
+gen_count="$(grep -c 'full-generate-key' "$GPG_LOG")"
+kill_count="$(grep -c 'gpgconf --kill agent' "$GPG_LOG")"
+[ "$gen_count" = 2 ] && ok "generation attempted once, then curses retry" || fail "generation attempts = $gen_count (want 2)"
+[ "$kill_count" = 1 ] && ok "agent restarted once (curses switch only)" || fail "agent kills = $kill_count (want 1)"
+assert_contains "$HOME/.gnupg/gpg-agent.conf" 'pinentry-curses' "agent.conf switched from emacs to curses"
+assert_exists "$HOME/.password-store/.gpg-id" "pass initialized after emacs→curses fallback"
 
 # ══ F. self-update from a git checkout ═══════════════════════════════════════
 

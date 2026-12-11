@@ -1089,6 +1089,11 @@ def do_setup_pass(args) -> bool:
             print("Key generation finished but no secret key is visible yet.")
             print(PASS_SETUP_MANUAL)
             return False
+    if _pass_initialized():
+        have = (_pass_store_dir() / ".gpg-id").read_text().strip().splitlines()[0]
+        print(f"`pass` already initialized ({have}); "
+              f"{len(keys)} GPG secret key(s) available. Ready.")
+        return True
     key = keys[0]
     wanted = getattr(args, "key", None)
     if wanted:
@@ -1111,11 +1116,6 @@ def do_setup_pass(args) -> bool:
         else:
             print(f"Using first key {key['keyid']} "
                   f"(pass --key <keyid> to choose another).")
-    if _pass_initialized():
-        have = (_pass_store_dir() / ".gpg-id").read_text().strip().splitlines()[0]
-        print(f"`pass` already initialized ({have}); "
-              f"GPG key {key['keyid']} available. Ready.")
-        return True
     print(f"`pass` is not initialized yet (no {_pass_store_dir()}/.gpg-id).")
     if dry:
         print(f"  [dry-run] would run: pass init {key['keyid']}")

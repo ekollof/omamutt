@@ -188,17 +188,20 @@ elif ! command -v pinentry >/dev/null 2>&1; then
 elif ! command -v pass >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
     warn "pass/gnupg not available yet — skipping guided setup; after installing dependencies run:"
     warn "  $SCRIPT_DIR/bin/mutt-account setup-pass"
+elif [ -f "${PASSWORD_STORE_DIR:-$HOME/.password-store}/.gpg-id" ] \
+     && gpg --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec:'; then
+    say "── pass/GPG setup: already set up — skipping"
 else
     say "── pass/GPG setup"
-    if [ "$DRY_RUN" = yes ]; then
-        "$SCRIPT_DIR/bin/mutt-account" --dry-run setup-pass || \
+    setup_args=()
+    [ "$DRY_RUN" = yes ] && setup_args+=(--dry-run)
+    [ "$ASSUME_YES" = yes ] && setup_args+=(--yes)
+    if ! "$SCRIPT_DIR/bin/mutt-account" "${setup_args[@]}" setup-pass; then
+        if [ "$DRY_RUN" = yes ]; then
             warn "pass is not set up (see --dry-run output above)"
-    elif [ "$ASSUME_YES" = yes ]; then
-        "$SCRIPT_DIR/bin/mutt-account" --yes setup-pass || \
+        else
             warn "pass is not set up yet — run \`mutt-account setup-pass\` (guided) any time"
-    else
-        "$SCRIPT_DIR/bin/mutt-account" setup-pass || \
-            warn "pass is not set up yet — run \`mutt-account setup-pass\` (guided) any time"
+        fi
     fi
 fi
 

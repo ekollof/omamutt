@@ -85,6 +85,11 @@ say "A1: syntax"
 bash -n "$REPO/install.sh" && bash -n "$REPO/bin/add-account" && ok "bash -n" \
     || fail "bash syntax"
 python3 -m py_compile "$REPO/bin/mutt-account" && ok "py_compile" || fail "py_compile"
+if grep -nE '\\[[:space:]]+$' "$REPO/install.sh" "$REPO/bin/add-account" >/dev/null 2>&1; then
+    fail "trailing whitespace after backslash continuation in shell scripts"
+else
+    ok "no trailing-whitespace line continuations"
+fi
 
 say "A2: install --dry-run writes nothing"
 "$REPO/install.sh" --dry-run --no-packages --yes >/dev/null 2>&1 \
@@ -742,6 +747,46 @@ assert_contains "$MUTT/mailcap" 'v3 marker' "update to v3 redeployed"
 "$DEPMGR" update --repo "$BASE" --yes </dev/null >"$BASE/update-badrepo.out" 2>&1
 assert_rc 1 "$?" "update rejects a non-git --repo path"
 assert_contains "$BASE/update-badrepo.out" 'not a git checkout' "bad --repo guidance printed"
+
+# ══ G. already-set-up pass: walker (and install.sh) skip cleanly ═════════════
+
+say "G: ready pass store skips key selection everywhere"
+setup_home "$BASE/homeK"
+MUTT="$HOME/.config/mutt"
+mkdir -p "$BASE/stubbin4"
+cat > "$BASE/stubbin4/gpg" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg $*" >> "$GPG_LOG"
+for a in "$@"; do
+    if [ "$a" = "--list-secret-keys" ]; then
+        printf 'sec:u:255:22:KEYONE1111111111:1700000000::u:::scESK::::::23::0:\n'
+        printf 'fpr:::::::::AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:\n'
+        printf 'uid:u::::1700000000::X111::Alice Example <alice@example.com>::::::::::\n'
+        printf 'sec:u:255:22:KEYTWO2222222222:1700000000::u:::scESK::::::23::0:\n'
+        printf 'fpr:::::::::BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB:\n'
+        printf 'uid:u::::1700000000::X222::Alice Example <alice@office.example.com>::::::::::\n'
+        exit 0
+    fi
+done
+exit 0
+EOF
+chmod +x "$BASE/stubbin4/gpg"
+export PATH="$BASE/stubbin4:$PATH"
+export GPG_LOG="$BASE/gpg5.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
+mkdir -p "$HOME/.password-store"
+printf 'alice@example.com\n' > "$HOME/.password-store/.gpg-id"
+
+"$REPO/install.sh" --no-packages --yes </dev/null >"$BASE/installK.out" 2>&1 \
+    || fail "install K failed"
+assert_contains "$BASE/installK.out" 'already set up — skipping' "install.sh fast-path skips walker when ready"
+assert_not_contains "$BASE/installK.out" 'Multiple GPG secret keys' "install did not list keys when ready"
+"$HOME/.config/mutt/scripts/mutt-account" setup-pass </dev/null >"$BASE/setupK.out" 2>&1
+assert_rc 0 "$?" "setup-pass ready short-circuit exits 0"
+assert_contains "$BASE/setupK.out" 'already initialized' "setup-pass reports initialized"
+assert_not_contains "$BASE/setupK.out" 'Multiple GPG secret keys' "setup-pass does not list keys when ready"
+assert_not_contains "$BASE/setupK.out" 'Select key number' "setup-pass does not prompt for a key when ready"
+grep -qx 'alice@example.com' "$HOME/.password-store/.gpg-id" \
+    && ok ".gpg-id untouched by ready short-circuits" || fail ".gpg-id modified"
 
 say ""
 if [ "$FAILURES" -ne 0 ]; then

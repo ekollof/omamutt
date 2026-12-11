@@ -14,6 +14,7 @@
 #                                    config is simply re-rendered instead.
 #   ./install.sh --skip-pass-setup   don't run the guided pass/GPG setup
 #                                    (mutt-account setup-pass does it on demand)
+#   ./install.sh --skip-symlink      don't symlink mutt-account into ~/.local/bin
 #   ./install.sh --skip-systemd      don't install/enable the mbsync timer
 #   ./install.sh --yes               never prompt
 #
@@ -48,6 +49,7 @@ ASSUME_YES=no
 NO_PACKAGES=no
 SKIP_SYSTEMD=no
 SKIP_PASS_SETUP=no
+SKIP_SYMLINK=no
 KEEP_CONFIG=no
 SKIP_MIGRATE=no
 MIGRATE=no
@@ -82,6 +84,7 @@ while [ $# -gt 0 ]; do
         --no-packages) NO_PACKAGES=yes ;;
         --skip-systemd) SKIP_SYSTEMD=yes ;;
         --skip-pass-setup) SKIP_PASS_SETUP=yes ;;
+        --skip-symlink) SKIP_SYMLINK=yes ;;
         --force-config) ;;  # accepted for compatibility; backup+replace is the default
         --keep-config) KEEP_CONFIG=yes ;;
         --skip-migrate) SKIP_MIGRATE=yes ;;
@@ -228,6 +231,49 @@ if [ "$DRY_RUN" != yes ]; then
     chmod +x "$MUTT_DIR"/scripts/* 2>/dev/null || true
 elif [ -d "$MUTT_DIR/scripts" ]; then
     say "  [dry-run] chmod +x $MUTT_DIR/scripts/*"
+fi
+
+# ── 2b. PATH symlink for mutt-account ────────────────────────────────────────
+
+BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+LINK="$BIN_DIR/mutt-account"
+TARGET="$MUTT_DIR/scripts/mutt-account"
+LINK_HINT=""
+
+if [ "$SKIP_SYMLINK" = yes ]; then
+    say "── PATH symlink skipped (--skip-symlink)"
+    LINK_HINT="link it yourself: ln -s $TARGET $LINK"
+elif [ -L "$LINK" ]; then
+    if [ "$(readlink "$LINK")" = "$TARGET" ]; then
+        say "── PATH symlink: ok (already linked) $LINK"
+        LINK_HINT="on PATH via $LINK"
+    else
+        KEPT+=("$LINK")
+        warn "$LINK already exists and points elsewhere ($(readlink "$LINK")) — keeping it;"
+        warn "remove it and re-run install.sh to link $TARGET"
+        LINK_HINT="pre-existing $LINK kept (see warning above)"
+    fi
+elif [ -e "$LINK" ]; then
+    say "── PATH symlink: $LINK"
+    run cp "$LINK" "$LINK.bak.$TS"
+    run rm -f "$LINK"
+    run ln -s "$TARGET" "$LINK"
+    BACKED_UP+=("$LINK")
+    say "  updated (backup: $LINK.bak.$TS) $LINK -> $TARGET"
+    LINK_HINT="on PATH via $LINK"
+else
+    say "── PATH symlink: $LINK"
+    run mkdir -p "$BIN_DIR"
+    run ln -s "$TARGET" "$LINK"
+    say "  linked $LINK -> $TARGET"
+    LINK_HINT="on PATH via $LINK"
+fi
+
+if [ "$SKIP_SYMLINK" != yes ]; then
+    case ":$PATH:" in
+        *":$BIN_DIR:"*) ;;
+        *) warn "$BIN_DIR is not on your PATH — add it (e.g. export PATH=\"$BIN_DIR:\$PATH\") or move the symlink" ;;
+    esac
 fi
 
 # ── 3. skeletons (only if missing) ───────────────────────────────────────────
@@ -391,7 +437,7 @@ if [ "${#BACKED_UP[@]}" -gt 0 ]; then
     printf '  %s\n' "${BACKED_UP[@]}"
 fi
 if [ "${#KEPT[@]}" -gt 0 ]; then
-    say "Kept existing (differing) files (--keep-config) — re-run without it to update them (backed up first):"
+    say "Kept existing files (not overwritten; --keep-config and pre-existing symlinks — see warnings above):"
     printf '  %s\n' "${KEPT[@]}"
 fi
 say ""
@@ -401,7 +447,6 @@ say "                 $MUTT_DIR/scripts/mutt-account add            # interactiv
 say "                 $MUTT_DIR/scripts/mutt-account add --id work --email … --imap-host …"
 say "                 (or: mutt-account migrate   to adopt accounts that already exist)"
 say "  2. Manage:     mutt-account list | show <id> | edit <id> | delete <id> | doctor | update"
-say "                 (symlink it onto PATH if you like:"
-say "                   ln -s $MUTT_DIR/scripts/mutt-account ~/.local/bin/mutt-account)"
+say "                 ($LINK_HINT)"
 say "  3. Sync/index: mbsync -a && notmuch new     (or wait for mbsync.timer)"
 say "  4. Launch:     neomutt   (F-keys switch accounts; see muttrc managed block)"

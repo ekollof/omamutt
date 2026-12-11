@@ -124,6 +124,7 @@ say "A2: install --dry-run writes nothing"
     || fail "dry-run install exited non-zero"
 assert_not_exists "$MUTT/muttrc" "dry-run: no muttrc"
 assert_not_exists "$HOME/.msmtprc" "dry-run: no msmtprc"
+assert_not_exists "$HOME/.local/bin/mutt-account" "dry-run: no PATH symlink"
 
 say "A3: install (idempotent, keeps existing files)"
 "$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "install failed"
@@ -131,6 +132,9 @@ assert_exists "$MUTT/muttrc" "muttrc deployed"
 assert_exists "$MUTT/scripts/mutt-account" "mutt-account deployed"
 assert_exists "$MUTT/scripts/add-account" "add-account wrapper deployed"
 [ -x "$MUTT/scripts/mutt-account" ] && ok "mutt-account executable" || fail "mutt-account not executable"
+[ -L "$HOME/.local/bin/mutt-account" ] \
+    && [ "$(readlink "$HOME/.local/bin/mutt-account")" = "$MUTT/scripts/mutt-account" ] \
+    && ok "mutt-account symlinked into ~/.local/bin" || fail "PATH symlink missing/wrong"
 [ "$(stat -c %a "$HOME/.msmtprc")" = 600 ] && ok "msmtprc mode 600" || fail "msmtprc mode != 600"
 assert_exists "$HOME/.cache/mutt/bodies" "cache bodies dir created (headers is a neomutt-managed file, not a dir)"
 "$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "second install failed"
@@ -139,6 +143,22 @@ if find "$MUTT" -name '*.bak.*' | grep -q .; then
 else
     ok "second install: no clobber/backups"
 fi
+
+say "A3b: PATH symlink conflicts are kept; --skip-symlink opts out"
+ln -sf /bin/true "$HOME/.local/bin/mutt-account"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >"$BASE/install-symlink.out" 2>&1 \
+    || fail "install with conflicting symlink failed"
+[ "$(readlink "$HOME/.local/bin/mutt-account")" = "/bin/true" ] \
+    && ok "conflicting symlink kept" || fail "conflicting symlink was replaced"
+assert_contains "$BASE/install-symlink.out" 'points elsewhere' "symlink conflict warned"
+rm -f "$HOME/.local/bin/mutt-account"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup --skip-symlink </dev/null >/dev/null 2>&1 \
+    || fail "install --skip-symlink failed"
+assert_not_exists "$HOME/.local/bin/mutt-account" "--skip-symlink leaves PATH untouched"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 \
+    || fail "install recreating symlink failed"
+[ -L "$HOME/.local/bin/mutt-account" ] \
+    && ok "symlink recreated on re-run" || fail "symlink not recreated"
 
 say "A4: add generic account (non-interactive)"
 mkdir -p "$HOME/.password-store"

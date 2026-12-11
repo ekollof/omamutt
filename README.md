@@ -49,12 +49,12 @@ default). Manager-side rewrites additionally back up under
 `~/.config/mutt/backups/<timestamp>/`. `--dry-run` prints everything it
 would do and writes nothing.
 
-Optional but recommended — put the manager on your PATH:
-
-```sh
-ln -s ~/.config/mutt/scripts/mutt-account ~/.local/bin/mutt-account
-mutt-account --help
-```
+`install.sh` also symlinks the manager into `~/.local/bin/mutt-account`
+(`$XDG_BIN_HOME` if set) so `mutt-account` is on PATH — if a link or file
+already exists there pointing elsewhere it is kept with a warning instead
+(`--skip-symlink` opts out entirely). If that directory isn't on your PATH
+the installer warns; add it (e.g. `export PATH="$HOME/.local/bin:$PATH"`).
+Smoke-test the result with `mutt-account --help`.
 
 ### 2. Set up the password store (pass + GPG)
 

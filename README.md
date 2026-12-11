@@ -44,6 +44,7 @@ mutt-account edit <id>                  # $EDITOR on the registry, then regenera
 mutt-account delete <id> [--purge-mail] [--purge-pass]
 mutt-account list | show <id>           # show redacts plaintext passwords
 mutt-account passwd <id> [--imap|--smtp]
+mutt-account setup-pass [--key <keyid>]   # guided GPG keypair + `pass init` setup
 mutt-account regenerate                 # re-render all generated files from registries
 mutt-account migrate [--force]          # adopt pre-existing hand-written config
 mutt-account doctor                     # deps, neomutt parse, drift, pass entries
@@ -51,6 +52,30 @@ mutt-account --dry-run <cmd> …          # diffs only, writes nothing
 ```
 
 `add-account` still works as a compatibility alias for `mutt-account add`.
+
+### First run: pass/GPG setup
+
+Account passwords are stored with [`pass`](https://www.passwordstore.org/),
+which encrypts them with a GPG keypair. On a fresh machine neither exists
+yet, so omamutt walks you through it:
+
+- `install.sh` runs the guided setup after installing packages
+  (`--skip-pass-setup` to opt out), and
+- `mutt-account setup-pass` runs it any time: it detects whether a GPG
+  secret key exists, offers to generate one (`gpg --full-generate-key`, with
+  a passphrase prompt via gpg-agent), lets you pick among multiple keys
+  (`--key <keyid>`), and finishes with `pass init <keyid>`. It is idempotent
+  when everything is already in place, and non-interactive runs just print
+  the equivalent manual commands instead of generating anything.
+- `add --store-pass` and `passwd` check readiness first and offer the same
+  guided setup on the spot; `doctor` warns while pass/GPG isn't ready.
+
+Manual equivalent:
+
+```sh
+gpg --full-generate-key                # create a keypair (set a passphrase)
+pass init <keyid>                      # gpg --list-secret-keys --keyid-format=long
+```
 
 ### How accounts are stored
 

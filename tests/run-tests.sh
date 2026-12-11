@@ -9,6 +9,8 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE="$(mktemp -d /tmp/opencode/omamutt-test.XXXXXX)"
 PASS_LOG="$BASE/pass.log"
 export PASS_LOG
+GPG_LOG="$BASE/gpg.log"
+export GPG_LOG
 FAILURES=0
 
 say() { printf '\n== %s\n' "$*"; }
@@ -37,9 +39,30 @@ mkdir -p "$BASE/stubbin"
 cat > "$BASE/stubbin/pass" <<'EOF'
 #!/usr/bin/env bash
 echo "pass $*" >> "$PASS_LOG"
+case "${1:-}" in
+    init)
+        d="${PASSWORD_STORE_DIR:-$HOME/.password-store}"
+        mkdir -p "$d"; printf '%s\n' "${2:-}" > "$d/.gpg-id" ;;
+esac
 exit 0
 EOF
 chmod +x "$BASE/stubbin/pass"
+# shared gpg stub: always reports one secret key (phases A-D simulate a
+# ready pass store; phase E shadows this with a stateful stub)
+cat > "$BASE/stubbin/gpg" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg $*" >> "$GPG_LOG"
+for a in "$@"; do
+    if [ "$a" = "--list-secret-keys" ]; then
+        printf 'sec:u:255:22:STUBKEY1234567890:1700000000::u:::scESK::::::23::0:\n'
+        printf 'fpr:::::::::ABCDEF0123456789ABCDEF0123456789ABCDEF01:\n'
+        printf 'uid:u::::1700000000::X923456789::Stub User <stub@example.com>::::::::::\n'
+        exit 0
+    fi
+done
+exit 0
+EOF
+chmod +x "$BASE/stubbin/gpg"
 
 setup_home() { # <dir>
     export HOME="$1"
@@ -68,14 +91,14 @@ assert_not_exists "$MUTT/muttrc" "dry-run: no muttrc"
 assert_not_exists "$HOME/.msmtprc" "dry-run: no msmtprc"
 
 say "A3: install (idempotent, keeps existing files)"
-"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install failed"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "install failed"
 assert_exists "$MUTT/muttrc" "muttrc deployed"
 assert_exists "$MUTT/scripts/mutt-account" "mutt-account deployed"
 assert_exists "$MUTT/scripts/add-account" "add-account wrapper deployed"
 [ -x "$MUTT/scripts/mutt-account" ] && ok "mutt-account executable" || fail "mutt-account not executable"
 [ "$(stat -c %a "$HOME/.msmtprc")" = 600 ] && ok "msmtprc mode 600" || fail "msmtprc mode != 600"
 assert_exists "$HOME/.cache/mutt/bodies" "cache bodies dir created (headers is a neomutt-managed file, not a dir)"
-"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "second install failed"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "second install failed"
 if find "$MUTT" -name '*.bak.*' | grep -q .; then
     fail "second install created backups (not idempotent)"
 else
@@ -83,6 +106,8 @@ else
 fi
 
 say "A4: add generic account (non-interactive)"
+mkdir -p "$HOME/.password-store"
+printf 'STUBKEY1234567890\n' > "$HOME/.password-store/.gpg-id"
 MA add --id demo --realname "Demo User" --email demo@example.com \
     --imap-host imap.example.com --imap-user demo \
     --smtp-host smtp.example.com --smtp-user demo \
@@ -190,7 +215,7 @@ mkdir -p "$BASE/repo2"
 cp -a "$REPO/install.sh" "$REPO/bin" "$REPO/config" "$BASE/repo2/"
 printf '\n# template-update-marker\n' >> "$BASE/repo2/config/mutt/mailcap"
 printf '\n# template-update-marker\n' >> "$BASE/repo2/config/mutt/muttrc"
-"$BASE/repo2/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "re-run install failed"
+"$BASE/repo2/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "re-run install failed"
 assert_contains "$MUTT/mailcap" 'template-update-marker' "live mailcap updated to new template"
 assert_contains "$MUTT/muttrc" 'template-update-marker' "live muttrc base updated to new template"
 assert_contains "$MUTT/muttrc" '>>> omamutt accounts >>>' "managed markers intact after template replace"
@@ -208,7 +233,7 @@ TERM=dumb neomutt -n -F "$MUTT/muttrc" -D >/dev/null 2>&1 \
 say "B: sandbox home with legacy config"
 setup_home "$BASE/homeB"
 MUTT="$HOME/.config/mutt"
-"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install B failed"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "install B failed"
 # overwrite with a legacy (unmarked) layout resembling the original setup:
 # mutt id "office" but mbsync account "office-mail", Gmail channels,
 # record=+Archives, extra Cases folder, no msmtprc at all.
@@ -441,10 +466,10 @@ EOF
 say "C: re-run over unmanaged legacy config backs it up and adopts it"
 setup_home "$BASE/homeC"
 MUTT="$HOME/.config/mutt"
-"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install C failed"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "install C failed"
 write_legacy
 cp "$MUTT/muttrc" "$BASE/legacy-muttrc.before"
-"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "re-run install over legacy failed"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "re-run install over legacy failed"
 cbak="$(ls "$MUTT"/muttrc.bak.* 2>/dev/null | head -1)"
 [ -n "$cbak" ] && ok "unmanaged muttrc backed up before replace ($cbak)" \
     || fail "no backup of unmanaged muttrc"
@@ -459,10 +484,10 @@ TERM=dumb neomutt -n -F "$MUTT/muttrc" -D >/dev/null 2>&1 \
 say "C2: --keep-config leaves unmanaged config untouched"
 setup_home "$BASE/homeD"
 MUTT="$HOME/.config/mutt"
-"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install D failed"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "install D failed"
 write_legacy
 cp "$MUTT/muttrc" "$BASE/legacy-muttrc.beforeD"
-"$REPO/install.sh" --no-packages --yes --keep-config >/dev/null 2>&1 || fail "keep-config re-run failed"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup --keep-config >/dev/null 2>&1 || fail "keep-config re-run failed"
 cmp -s "$MUTT/muttrc" "$BASE/legacy-muttrc.beforeD" \
     && ok "muttrc untouched under --keep-config" || fail "muttrc modified despite --keep-config"
 if ls "$MUTT"/muttrc.bak.* >/dev/null 2>&1; then
@@ -475,6 +500,116 @@ if ls "$MUTT/accounts.d/"*.account >/dev/null 2>&1; then
 else
     ok "no auto-migrate under --keep-config"
 fi
+
+# ══ E. guided pass/GPG setup (stubbed gpg) ═══════════════════════════════════
+
+say "E: setup-pass walker"
+setup_home "$BASE/homeE"
+MUTT="$HOME/.config/mutt"
+mkdir -p "$BASE/stubbin2"
+cat > "$BASE/stubbin2/gpg" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg $*" >> "$GPG_LOG"
+for a in "$@"; do
+    case "$a" in
+        --list-secret-keys)
+            if [ -f "$HOME/.gnupg/.test-key-generated" ]; then
+                printf 'sec:u:255:22:ABCD1234EFGH5678:1700000000::u:::scESK::::::23::0:\n'
+                printf 'fpr:::::::::ABCDEF0123456789ABCDEF0123456789ABCD1234:\n'
+                printf 'uid:u::::1700000000::X923456789::Alice Example <alice@example.com>::::::::::\n'
+            fi
+            exit 0 ;;
+        --full-generate-key|--quick-generate-key)
+            mkdir -p "$HOME/.gnupg"; touch "$HOME/.gnupg/.test-key-generated"; exit 0 ;;
+    esac
+done
+exit 0
+EOF
+chmod +x "$BASE/stubbin2/gpg"
+cat > "$BASE/ptyrun.py" <<'EOF'
+import os, pty, select, sys, time
+cmd = sys.argv[1:]
+inputs = [s for s in os.environ.get("PTY_INPUT", "").split("|") if s != ""]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(cmd[0], cmd)
+out = b""
+idx = 0
+deadline = time.time() + 30
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if fd in r:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        out += data
+        if idx < len(inputs):
+            os.write(fd, (inputs[idx] + "\n").encode()); idx += 1
+    elif idx < len(inputs):
+        os.write(fd, (inputs[idx] + "\n").encode()); idx += 1
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+sys.exit(os.waitstatus_to_exitcode(status))
+EOF
+export PATH="$BASE/stubbin2:$PATH"
+export GPG_LOG="$BASE/gpg.log"
+: > "$GPG_LOG"; : > "$PASS_LOG"
+
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup >/dev/null 2>&1 || fail "install E failed"
+MA add --id demo --realname "Demo User" --email demo@example.com \
+    --imap-host imap.example.com --imap-user demo \
+    --smtp-host smtp.example.com --smtp-user demo \
+    --yes --no-store-pass </dev/null >/dev/null 2>&1 || fail "add demo (E) failed"
+
+doctor_out="$(MA doctor </dev/null 2>&1)"
+case "$doctor_out" in
+    *setup-pass*) ok "doctor warns about missing GPG/pass setup" ;;
+    *) fail "doctor did not warn about pass setup" ;;
+esac
+
+MA passwd demo </dev/null >"$BASE/passwd-before.out" 2>&1
+assert_rc 1 "$?" "passwd refuses before pass/GPG setup"
+assert_contains "$BASE/passwd-before.out" 'mutt-account setup-pass' "passwd failure points at guided setup"
+assert_not_contains "$PASS_LOG" 'pass insert' "no password stored before setup"
+
+MA setup-pass </dev/null >"$BASE/setup-noninteractive.out" 2>&1
+assert_rc 1 "$?" "non-interactive setup-pass does not generate a key"
+assert_contains "$BASE/setup-noninteractive.out" 'gpg --full-generate-key' "non-interactive setup prints manual commands"
+assert_not_contains "$GPG_LOG" 'full-generate-key' "gpg generation not attempted non-interactively"
+
+PTY_INPUT='y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass >/dev/null 2>&1
+assert_rc 0 "$?" "interactive setup-pass (pty) succeeds"
+assert_contains "$GPG_LOG" 'full-generate-key' "walker generated a GPG keypair"
+assert_contains "$PASS_LOG" 'pass init ABCD1234EFGH5678' "walker ran pass init with the new key"
+assert_exists "$HOME/.password-store/.gpg-id" ".gpg-id created by walker"
+
+MA setup-pass </dev/null >/dev/null 2>&1
+assert_rc 0 "$?" "setup-pass is idempotent when already set up"
+gen_count="$(grep -c 'full-generate-key' "$GPG_LOG")"
+[ "$gen_count" = 1 ] && ok "keypair generated exactly once" || fail "keypair generated $gen_count times"
+
+MA passwd demo </dev/null >/dev/null 2>&1 || fail "passwd after setup failed"
+assert_contains "$PASS_LOG" 'pass insert' "passwd stores password after setup"
+doctor_out="$(MA doctor </dev/null 2>&1)"
+case "$doctor_out" in
+    *setup-pass*) fail "doctor still warns about pass setup after setup" ;;
+    *) ok "doctor clean of pass-setup warnings after setup" ;;
+esac
+
+say "E2: install.sh runs the walker (unless --skip-pass-setup)"
+setup_home "$BASE/homeG"
+export PATH="$BASE/stubbin2:$PATH"
+export GPG_LOG="$BASE/gpg2.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
+python3 "$BASE/ptyrun.py" "$REPO/install.sh" --no-packages --yes >/dev/null 2>&1
+assert_exists "$HOME/.password-store/.gpg-id" "install.sh ran guided pass setup (pty, --yes)"
+
+setup_home "$BASE/homeH"
+export PATH="$BASE/stubbin2:$PATH"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install H failed"
+assert_not_exists "$HOME/.password-store/.gpg-id" "--skip-pass-setup leaves pass untouched"
 
 say ""
 if [ "$FAILURES" -ne 0 ]; then

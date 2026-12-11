@@ -12,6 +12,8 @@
 #                                    automatically when unmanaged accounts are
 #                                    found; with registries present, managed
 #                                    config is simply re-rendered instead.
+#   ./install.sh --skip-pass-setup   don't run the guided pass/GPG setup
+#                                    (mutt-account setup-pass does it on demand)
 #   ./install.sh --skip-systemd      don't install/enable the mbsync timer
 #   ./install.sh --yes               never prompt
 #
@@ -45,6 +47,7 @@ DRY_RUN=no
 ASSUME_YES=no
 NO_PACKAGES=no
 SKIP_SYSTEMD=no
+SKIP_PASS_SETUP=no
 KEEP_CONFIG=no
 SKIP_MIGRATE=no
 MIGRATE=no
@@ -77,6 +80,7 @@ while [ $# -gt 0 ]; do
         --yes|-y) ASSUME_YES=yes ;;
         --no-packages) NO_PACKAGES=yes ;;
         --skip-systemd) SKIP_SYSTEMD=yes ;;
+        --skip-pass-setup) SKIP_PASS_SETUP=yes ;;
         --force-config) ;;  # accepted for compatibility; backup+replace is the default
         --keep-config) KEEP_CONFIG=yes ;;
         --skip-migrate) SKIP_MIGRATE=yes ;;
@@ -162,6 +166,32 @@ else
     warn "  ${PACKAGES[*]}"
     if [ "$DRY_RUN" != yes ]; then
         exit 1
+    fi
+fi
+
+# ── 1b. pass/GPG setup ───────────────────────────────────────────────────────
+# Passwords are stored via `pass`, which needs a GPG keypair + `pass init`.
+# The manager walks the user through it (key generation offers its own
+# prompts via gpg); non-interactively it just prints the manual commands.
+# Failure here never aborts the install — mutt-account re-offers the guided
+# setup whenever a password actually needs storing.
+
+if [ "$SKIP_PASS_SETUP" = yes ]; then
+    say "── pass setup skipped (--skip-pass-setup)"
+elif ! command -v pass >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
+    warn "pass/gnupg not available yet — skipping guided setup; after installing dependencies run:"
+    warn "  $SCRIPT_DIR/bin/mutt-account setup-pass"
+else
+    say "── pass/GPG setup"
+    if [ "$DRY_RUN" = yes ]; then
+        "$SCRIPT_DIR/bin/mutt-account" --dry-run setup-pass || \
+            warn "pass is not set up (see --dry-run output above)"
+    elif [ "$ASSUME_YES" = yes ]; then
+        "$SCRIPT_DIR/bin/mutt-account" --yes setup-pass || \
+            warn "pass is not set up yet — run \`mutt-account setup-pass\` (guided) any time"
+    else
+        "$SCRIPT_DIR/bin/mutt-account" setup-pass || \
+            warn "pass is not set up yet — run \`mutt-account setup-pass\` (guided) any time"
     fi
 fi
 

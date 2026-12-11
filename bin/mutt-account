@@ -25,6 +25,7 @@ Usage:
   mutt-account edit <id>                 # opens the registry in $EDITOR
   mutt-account delete <id> [--purge-mail] [--purge-pass]
   mutt-account passwd <id> [--imap|--smtp]
+  mutt-account setup-pass [--key <keyid>]  # guided GPG keypair + `pass init` setup
   mutt-account regenerate                # re-render all generated files from registries
   mutt-account migrate [--force]         # adopt pre-existing hand-written config
   mutt-account doctor                    # validate deps, parse, drift, pass entries
@@ -974,6 +975,148 @@ def confirm(msg, args):
     return prompt_yn(msg, default=False)
 
 
+PASS_SETUP_MANUAL = (
+    "Set it up manually:\n"
+    "  gpg --full-generate-key   # create a keypair (choose a passphrase)\n"
+    "  pass init <keyid>         # key ids: gpg --list-secret-keys --keyid-format=long\n"
+)
+
+
+def _gpg_secret_keys():
+    """List local GPG secret keys as [{keyid, fingerprint, uid, created}]."""
+    if not shutil.which("gpg"):
+        return []
+    try:
+        out = subprocess.run(
+            ["gpg", "--batch", "--with-colons", "--with-fingerprint",
+             "--list-secret-keys"], capture_output=True, text=True,
+            timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    keys = []
+    cur = None
+    for line in out.splitlines():
+        f = line.split(":")
+        if f[0] == "sec" and len(f) > 5:
+            cur = {"keyid": f[4], "created": f[5]}
+            keys.append(cur)
+        elif f[0] == "fpr" and cur is not None and len(f) > 9 and "fingerprint" not in cur:
+            cur["fingerprint"] = f[9]
+        elif f[0] == "uid" and cur is not None and len(f) > 9 and "uid" not in cur:
+            cur["uid"] = f[9]
+    return keys
+
+
+def _pass_store_dir() -> Path:
+    return Path(os.environ.get("PASSWORD_STORE_DIR")
+                or Path.home() / ".password-store").expanduser()
+
+
+def _pass_initialized() -> bool:
+    return (_pass_store_dir() / ".gpg-id").is_file()
+
+
+def do_setup_pass(args) -> bool:
+    """Guided pass/GPG setup. Returns True when pass is ready (or in dry-run)."""
+    dry = args.dry
+    if not shutil.which("gpg") or not shutil.which("pass"):
+        print("`gpg`/`pass` not found — run ./install.sh to install dependencies.")
+        return False
+    interactive = sys.stdin.isatty()
+    keys = _gpg_secret_keys()
+    if not keys:
+        print("No GPG secret key found. `pass` encrypts each stored password\n"
+              "with a GPG keypair, so a keypair + `pass init` are needed first.")
+        if dry:
+            print("  [dry-run] would run: gpg --full-generate-key, then pass init <keyid>")
+            return True
+        if not interactive:
+            print(PASS_SETUP_MANUAL)
+            return False
+        if not args.yes and not prompt_yn("Generate a new GPG keypair now?", True):
+            print(PASS_SETUP_MANUAL)
+            return False
+        print("Running `gpg --full-generate-key` — follow its prompts "
+              "(a passphrase is recommended; pass caches it via gpg-agent).")
+        if subprocess.run(["gpg", "--full-generate-key"]).returncode != 0:
+            print(PASS_SETUP_MANUAL)
+            return False
+        keys = _gpg_secret_keys()
+        if not keys:
+            print("Key generation finished but no secret key is visible yet.")
+            print(PASS_SETUP_MANUAL)
+            return False
+    key = keys[0]
+    wanted = getattr(args, "key", None)
+    if wanted:
+        match = [k for k in keys
+                 if wanted in k["keyid"] or wanted in k.get("uid", "")]
+        if not match:
+            die(f"no GPG secret key matching '{wanted}' "
+                f"(found: {', '.join(k['keyid'] for k in keys)})")
+        key = match[0]
+    elif len(keys) > 1:
+        print("Multiple GPG secret keys found:")
+        for i, k in enumerate(keys, 1):
+            print(f"  {i}) {k['keyid']}  {k.get('uid', '')}")
+        if interactive and not args.yes and not dry:
+            try:
+                idx = int(prompt("Select key number", "1", required=False))
+            except ValueError:
+                idx = 1
+            key = keys[min(max(idx, 1), len(keys)) - 1]
+        else:
+            print(f"Using first key {key['keyid']} "
+                  f"(pass --key <keyid> to choose another).")
+    if _pass_initialized():
+        have = (_pass_store_dir() / ".gpg-id").read_text().strip().splitlines()[0]
+        print(f"`pass` already initialized ({have}); "
+              f"GPG key {key['keyid']} available. Ready.")
+        return True
+    print(f"`pass` is not initialized yet (no {_pass_store_dir()}/.gpg-id).")
+    if dry:
+        print(f"  [dry-run] would run: pass init {key['keyid']}")
+        return True
+    if not interactive and not args.yes:
+        print(f"Run: pass init {key['keyid']}")
+        return False
+    if interactive and not args.yes and not prompt_yn(
+            f"Run `pass init {key['keyid']}` now?", True):
+        print(f"Run it manually: pass init {key['keyid']}")
+        return False
+    if subprocess.run(["pass", "init", key["keyid"]]).returncode != 0:
+        print(PASS_SETUP_MANUAL)
+        return False
+    print("`pass` is set up. Store account passwords with "
+          "`mutt-account passwd <id>` (or add --store-pass when adding accounts).")
+    return True
+
+
+def ensure_pass_ready(args):
+    """Die (with guided-setup pointers) unless pass can actually store secrets."""
+    if not shutil.which("pass") or not shutil.which("gpg"):
+        die("`pass`/`gpg` not found — run ./install.sh to install dependencies")
+    if _gpg_secret_keys() and _pass_initialized():
+        return
+    if args.dry:
+        print("  (dry-run) pass/GPG not ready — guided setup would run here")
+        return
+    print("`pass` is not set up yet (missing GPG secret key and/or `pass init`).",
+          file=sys.stderr)
+    if sys.stdin.isatty() and prompt_yn("Run the guided pass/GPG setup now?", True):
+        if do_setup_pass(args):
+            return
+    die("pass not ready — run the guided setup:\n"
+        "  mutt-account setup-pass\n"
+        "or manually:\n"
+        "  gpg --full-generate-key\n"
+        "  pass init <keyid>")
+
+
+def cmd_setup_pass(args):
+    sys.exit(0 if do_setup_pass(args) else 1)
+
+
 def run_pass_insert(key: str, dry: bool):
     if dry:
         print(f"  would run: pass insert -f {key}")
@@ -1175,6 +1318,7 @@ def cmd_add(args):
         store = args.store_pass or (interactive and not args.no_store_pass
                                      and prompt_yn("Store password(s) in pass now?", True))
         if store:
+            ensure_pass_ready(args)
             run_pass_insert(reg["pass_imap"], args.dry)
             if reg["pass_smtp"] != reg["pass_imap"]:
                 run_pass_insert(reg["pass_smtp"], args.dry)
@@ -1274,6 +1418,7 @@ def cmd_passwd(args):
     reg = accounts.get(args.id) or die(f"no such account '{args.id}'")
     if reg["pass_mode"] != "pass":
         die("account uses plaintext passwords; change them with `mutt-account edit`")
+    ensure_pass_ready(args)
     targets = []
     if args.imap or args.smtp:
         if args.imap:
@@ -1735,6 +1880,16 @@ def cmd_doctor(args):
     accounts = {}
     try:
         accounts = load_all()
+        if (accounts
+                and any(r.get("pass_mode") == "pass" for r in accounts.values())
+                and shutil.which("gpg") and shutil.which("pass")):
+            if not _gpg_secret_keys():
+                warn("no GPG secret key found — account passwords can't be stored "
+                     "or retrieved; run `mutt-account setup-pass` for guided setup "
+                     "(or `gpg --full-generate-key` + `pass init <keyid>`)")
+            elif not _pass_initialized():
+                warn("`pass` not initialized (no .gpg-id) — "
+                     "run `mutt-account setup-pass`")
         seen = {}
         for aid, reg in accounts.items():
             try:
@@ -1849,6 +2004,10 @@ def build_parser():
     sp.add_argument("--purge-mail", action="store_true", help="also delete the local Maildir")
     sp.add_argument("--purge-pass", action="store_true", help="also `pass rm` its entries")
 
+    sp = sub.add_parser("setup-pass", parents=[common],
+                        help="guided GPG keypair + `pass init` setup")
+    sp.add_argument("--key", help="GPG key id (or uid substring) to init pass with")
+
     sp = sub.add_parser("passwd", parents=[common],
                         help="set/change account password(s) in pass")
     sp.add_argument("id")
@@ -1872,11 +2031,12 @@ def main(argv=None):
     args.dry = getattr(args, "dry_run", False)
     args.yes = getattr(args, "yes", False)
     cmd = args.cmd
-    if cmd in ("add", "edit", "delete", "migrate", "regenerate"):
+    if cmd in ("add", "edit", "delete", "migrate", "regenerate", "setup-pass"):
         lock()
     {"list": cmd_list, "show": cmd_show, "add": cmd_add, "edit": cmd_edit,
-     "delete": cmd_delete, "passwd": cmd_passwd, "regenerate": cmd_regenerate,
-     "migrate": cmd_migrate, "doctor": cmd_doctor}[cmd](args)
+     "delete": cmd_delete, "passwd": cmd_passwd, "setup-pass": cmd_setup_pass,
+     "regenerate": cmd_regenerate, "migrate": cmd_migrate,
+     "doctor": cmd_doctor}[cmd](args)
 
 
 if __name__ == "__main__":

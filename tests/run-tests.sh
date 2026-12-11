@@ -611,6 +611,61 @@ export PATH="$BASE/stubbin2:$PATH"
 "$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install H failed"
 assert_not_exists "$HOME/.password-store/.gpg-id" "--skip-pass-setup leaves pass untouched"
 
+# ══ F. self-update from a git checkout ═══════════════════════════════════════
+
+say "F: mutt-account update (local git upstream/checkout)"
+setup_home "$BASE/homeF"
+MUTT="$HOME/.config/mutt"
+mkdir -p "$HOME/.password-store"
+printf 'STUBKEY1234567890\n' > "$HOME/.password-store/.gpg-id"
+mkdir -p "$BASE/upstream"
+cp -a "$REPO/bin" "$REPO/config" "$REPO/install.sh" "$REPO/README.md" "$BASE/upstream/"
+git -C "$BASE/upstream" init -q -b main
+git -C "$BASE/upstream" add -A
+git -C "$BASE/upstream" -c user.name=Tester -c user.email=test@example.com commit -qm v1
+git clone -q "$BASE/upstream" "$BASE/checkout"
+"$BASE/checkout/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 \
+    || fail "install F (v1) failed"
+DEPMGR="$MUTT/scripts/mutt-account"
+
+printf '\n# v2 marker\n' >> "$BASE/upstream/config/mutt/mailcap"
+printf '\n# v2 marker\n' >> "$BASE/upstream/bin/mutt-account"
+git -C "$BASE/upstream" add -A
+git -C "$BASE/upstream" -c user.name=Tester -c user.email=test@example.com commit -qm v2
+
+"$DEPMGR" update --repo "$BASE/checkout" --no-packages --yes </dev/null >"$BASE/update1.out" 2>&1 \
+    || fail "update to v2 failed: $(tail -5 "$BASE/update1.out")"
+assert_contains "$BASE/update1.out" 'Update complete' "update reported completion"
+[ "$(git -C "$BASE/checkout" rev-parse HEAD)" = "$(git -C "$BASE/upstream" rev-parse HEAD)" ] \
+    && ok "checkout fast-forwarded to v2" || fail "checkout not at upstream HEAD"
+cmp -s "$DEPMGR" "$BASE/checkout/bin/mutt-account" \
+    && ok "deployed manager updated to v2" || fail "deployed manager differs from v2"
+assert_contains "$MUTT/mailcap" 'v2 marker' "config redeployed to v2 templates"
+
+"$DEPMGR" update --repo "$BASE/checkout" --no-packages --yes </dev/null >"$BASE/update2.out" 2>&1 \
+    || fail "second update failed"
+assert_contains "$BASE/update2.out" 'Already up to date' "second update: already up to date"
+
+printf 'junk\n' >> "$BASE/checkout/README.md"
+"$DEPMGR" update --repo "$BASE/checkout" --no-packages --yes </dev/null >"$BASE/update-dirty.out" 2>&1
+assert_rc 1 "$?" "update refuses a dirty checkout"
+assert_contains "$BASE/update-dirty.out" 'uncommitted changes' "dirty refusal explains itself"
+git -C "$BASE/checkout" restore README.md
+
+printf '\n# v3 marker\n' >> "$BASE/upstream/config/mutt/mailcap"
+git -C "$BASE/upstream" add -A
+git -C "$BASE/upstream" -c user.name=Tester -c user.email=test@example.com commit -qm v3
+"$DEPMGR" update --check --repo "$BASE/checkout" </dev/null >"$BASE/update-check.out" 2>&1
+assert_rc 1 "$?" "--check exits 1 when updates are available"
+assert_contains "$BASE/update-check.out" 'available' "--check reports available commits"
+"$DEPMGR" update --repo "$BASE/checkout" --no-packages --yes </dev/null >/dev/null 2>&1 \
+    || fail "update to v3 failed"
+assert_contains "$MUTT/mailcap" 'v3 marker' "update to v3 redeployed"
+
+"$DEPMGR" update --repo "$BASE" --yes </dev/null >"$BASE/update-badrepo.out" 2>&1
+assert_rc 1 "$?" "update rejects a non-git --repo path"
+assert_contains "$BASE/update-badrepo.out" 'not a git checkout' "bad --repo guidance printed"
+
 say ""
 if [ "$FAILURES" -ne 0 ]; then
     echo "FAILED with $FAILURES failure(s); sandbox: $BASE" >&2

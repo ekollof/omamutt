@@ -45,6 +45,7 @@ mutt-account delete <id> [--purge-mail] [--purge-pass]
 mutt-account list | show <id>           # show redacts plaintext passwords
 mutt-account passwd <id> [--imap|--smtp]
 mutt-account setup-pass [--key <keyid>]   # guided GPG keypair + `pass init` setup
+mutt-account update [--check] [--repo PATH] [--no-packages] [--force]
 mutt-account regenerate                 # re-render all generated files from registries
 mutt-account migrate [--force]          # adopt pre-existing hand-written config
 mutt-account doctor                     # deps, neomutt parse, drift, pass entries
@@ -76,6 +77,25 @@ Manual equivalent:
 gpg --full-generate-key                # create a keypair (set a passphrase)
 pass init <keyid>                      # gpg --list-secret-keys --keyid-format=long
 ```
+
+### Updating
+
+`mutt-account update` brings the installed manager and config up to date
+from the omamutt git checkout: it fast-forward pulls the checkout
+(`--repo PATH`, `$OMAMUTT_REPO`, the repo the running script belongs to, or
+`~/Work/omamutt` by default) and then redeploys by running that checkout's
+`install.sh` — which, as always, backs up differing files before replacing
+them and re-renders managed account config.
+
+```sh
+mutt-account update --check   # fetch only; exit 1 if updates are available
+mutt-account update           # pull (fast-forward only) + redeploy everything
+mutt-account update --force   # deploy the working tree as-is (dirty checkout ok)
+```
+
+Uncommitted changes in the checkout make `update` refuse (commit/stash
+first, or use `--force`). `--no-packages` skips the dependency section of
+the redeploy. `--dry-run` fetches and reports without pulling or deploying.
 
 ### How accounts are stored
 

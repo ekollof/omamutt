@@ -26,6 +26,8 @@ Usage:
   mutt-account delete <id> [--purge-mail] [--purge-pass]
   mutt-account passwd <id> [--imap|--smtp]
   mutt-account setup-pass [--key <keyid>]  # guided GPG keypair + `pass init` setup
+  mutt-account update [--check] [--repo PATH] [--no-packages] [--force]
+                                             # update omamutt from its git checkout and redeploy
   mutt-account regenerate                # re-render all generated files from registries
   mutt-account migrate [--force]         # adopt pre-existing hand-written config
   mutt-account doctor                    # validate deps, parse, drift, pass entries
@@ -1444,6 +1446,117 @@ def cmd_regenerate(args):
           f"{', '.join(sorted(accounts))}.")
 
 
+# ── update ───────────────────────────────────────────────────────────────────
+
+def _git(repo: Path, *git_args):
+    return subprocess.run(["git", "-C", str(repo), *git_args],
+                          capture_output=True, text=True)
+
+
+def _is_git_checkout(repo: Path) -> bool:
+    return (repo.is_dir()
+            and _git(repo, "rev-parse", "--git-dir").returncode == 0)
+
+
+def _script_repo_root():
+    """Repo root when running from a checkout's bin/, else None."""
+    cand = Path(__file__).resolve().parent.parent
+    if (cand / ".git").exists() or (
+            Path(__file__).resolve().parent.name == "bin"
+            and (cand / "install.sh").is_file()):
+        return cand
+    return None
+
+
+def cmd_update(args):
+    # NOTE: deliberately not flock()-ed in main() — install.sh invokes
+    # mutt-account regenerate/migrate as subprocesses, which take the lock
+    # themselves; holding it here would deadlock against them.
+    if not shutil.which("git"):
+        die("`git` not found — install git, or update manually: "
+            "git -C <checkout> pull && <checkout>/install.sh")
+    if args.repo:
+        repo = Path(args.repo).expanduser()
+    elif os.environ.get("OMAMUTT_REPO"):
+        repo = Path(os.environ["OMAMUTT_REPO"]).expanduser()
+    else:
+        repo = _script_repo_root() or (Path.home() / "Work" / "omamutt")
+    if not _is_git_checkout(repo):
+        die(f"{repo} is not a git checkout. Clone omamutt first:\n"
+            f"  git clone https://github.com/ekollof/omamutt.git {repo}\n"
+            f"or pass --repo PATH (or set OMAMUTT_REPO).")
+
+    def _head():
+        r = _git(repo, "rev-parse", "--short", "HEAD")
+        return r.stdout.strip() if r.returncode == 0 else "?"
+
+    def _fetch_and_report():
+        """Returns (behind, ahead) after fetching; dies on fetch failure."""
+        f = _git(repo, "fetch", "--quiet")
+        if f.returncode != 0:
+            die(f"git fetch failed in {repo}:\n{(f.stderr or f.stdout).strip()[:400]}")
+        def _count(spec):
+            r = _git(repo, "rev-list", "--count", spec)
+            return int(r.stdout.strip() or 0) if r.returncode == 0 else 0
+        return _count("HEAD..@{upstream}"), _count("@{upstream}..HEAD")
+
+    if args.check or args.dry:
+        behind, ahead = _fetch_and_report()
+        if behind == 0:
+            print(f"Already up to date ({_head()}"
+                  + (f", {ahead} local commit(s) ahead" if ahead else "") + ").")
+            return
+        print(f"{behind} commit(s) available in {repo}:")
+        log = _git(repo, "log", "--oneline", "HEAD..@{upstream}")
+        for line in log.stdout.splitlines()[:20]:
+            print(f"  {line}")
+        if args.check:
+            sys.exit(1)
+        print("(dry-run) would pull (fast-forward) and redeploy via install.sh.")
+        return
+
+    status = _git(repo, "status", "--porcelain")
+    dirty = bool(status.stdout.strip())
+    if dirty and not args.force:
+        listing = "\n".join("  " + l for l in status.stdout.splitlines()[:10])
+        die(f"{repo} has uncommitted changes — commit or stash them first,\n"
+            f"or pass --force to deploy the working tree as-is:\n{listing}")
+
+    old_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    if dirty:
+        print("Deploying working tree as-is (--force; not pulling).")
+    else:
+        pull = _git(repo, "pull", "--ff-only")
+        last = (pull.stdout.strip().splitlines() or ["(no output)"])[-1]
+        print(last)
+        if pull.returncode != 0:
+            die(f"git pull --ff-only failed in {repo} "
+                f"(diverged? update it manually):\n"
+                f"{(pull.stderr or pull.stdout).strip()[:400]}")
+
+    install = repo / "install.sh"
+    if not install.is_file():
+        die(f"{install} not found — checkout looks incomplete; re-clone omamutt")
+    cmd = [str(install), "--yes"]
+    if args.no_packages:
+        cmd.append("--no-packages")
+    print(f"Redeploying via {install} ...")
+    rc = subprocess.run(cmd).returncode
+    if rc != 0:
+        die(f"install.sh exited {rc} — the checkout was updated but deployment "
+            f"failed; re-run {install} manually to finish")
+
+    deployed = MUTT_DIR / "scripts" / "mutt-account"
+    src = repo / "bin" / "mutt-account"
+    if deployed.is_file() and src.is_file() \
+            and deployed.read_bytes() != src.read_bytes():
+        print(f"  warning: {deployed} differs from {src} after install "
+              f"(was --keep-config in effect?)")
+    new_head = _git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    print(f"Update complete: {old_head[:7]} -> {new_head} "
+          f"(deployed to {deployed}; new invocations pick it up immediately)")
+
+
 # ── migrate ──────────────────────────────────────────────────────────────────
 
 def _parse_set_lines(text: str) -> dict:
@@ -2004,6 +2117,17 @@ def build_parser():
     sp.add_argument("--purge-mail", action="store_true", help="also delete the local Maildir")
     sp.add_argument("--purge-pass", action="store_true", help="also `pass rm` its entries")
 
+    sp = sub.add_parser("update", parents=[common],
+                        help="update omamutt from its git checkout and redeploy")
+    sp.add_argument("--repo", help="omamutt checkout path (default $OMAMUTT_REPO, "
+                                   "the script's repo, or ~/Work/omamutt)")
+    sp.add_argument("--check", action="store_true",
+                    help="fetch only; report availability (exit 1 if updates available)")
+    sp.add_argument("--no-packages", action="store_true",
+                    help="pass --no-packages to install.sh")
+    sp.add_argument("--force", action="store_true",
+                    help="deploy the working tree as-is without pulling (allows dirty checkout)")
+
     sp = sub.add_parser("setup-pass", parents=[common],
                         help="guided GPG keypair + `pass init` setup")
     sp.add_argument("--key", help="GPG key id (or uid substring) to init pass with")
@@ -2035,6 +2159,7 @@ def main(argv=None):
         lock()
     {"list": cmd_list, "show": cmd_show, "add": cmd_add, "edit": cmd_edit,
      "delete": cmd_delete, "passwd": cmd_passwd, "setup-pass": cmd_setup_pass,
+     "update": cmd_update,
      "regenerate": cmd_regenerate, "migrate": cmd_migrate,
      "doctor": cmd_doctor}[cmd](args)
 

@@ -11,30 +11,162 @@ had an `add-account` script, two modes per account (local Maildir via
 mbsync, direct IMAP), `pass`-stored passwords, sidebar, notmuch virtual
 mailboxes, and palette-name colors that follow the desktop theme.
 
-## Quick start
+## Onboarding
+
+End-to-end setup on a fresh machine (Arch/Omarchy assumed for the pacman
+dependency install). You need `git` and `python3` (the manager itself is
+stdlib-only), plus a real terminal for the interactive GPG/pinentry prompts
+(the curses pinentry fallback also works over ssh/tmux).
+
+### 1. Install
 
 ```sh
-./install.sh               # packages (pacman), config, mbsync systemd timer
-./install.sh --migrate     # additionally adopt accounts that already exist
-~/.config/mutt/scripts/mutt-account add          # interactive wizard
-~/.config/mutt/scripts/mutt-account list
-neomutt
+git clone https://github.com/ekollof/omamutt.git ~/Work/omamutt
+cd ~/Work/omamutt
+./install.sh              # preview first with: ./install.sh --dry-run
 ```
 
-`install.sh` is idempotent and safe to re-run: re-running **updates** the
-running config. Any existing file that differs from the shipped template —
+`install.sh` will:
+
+- install dependencies via `pacman -S --needed` (asks for sudo; `--yes`
+  skips confirmations) — including `pass`, `gnupg`, and `pinentry`
+- deploy the config to `~/.config/mutt/` (plus `mutt-account`/`add-account`
+  into `~/.config/mutt/scripts/`); create `~/.msmtprc`, `~/.mbsyncrc`, and
+  the notmuch config skeletons **only if missing**
+- enable the `mbsync.timer` systemd user timer (sync + `notmuch new` every
+  5 minutes; `--skip-systemd` to opt out)
+- run the guided pass/GPG setup (next step; `--skip-pass-setup` to opt out)
+- reconcile accounts: re-render managed config from any existing
+  registries, or adopt hand-written legacy accounts (see step 3b)
+
+It is idempotent and safe to re-run — re-running **updates** the running
+config: any existing file that differs from the shipped template —
 including a hand-written, unmanaged one — is first backed up to
-`<file>.bak.<timestamp>` next to it, then replaced. Afterwards the account
-config is reconciled automatically: `mutt-account regenerate` re-renders
-all managed sections from the registries, or, if no registries exist yet
-but hand-written `accounts/*.muttrc` files do, `mutt-account migrate`
-adopts them (with its own backups under `~/.config/mutt/backups/`).
-`--keep-config` restores the old never-overwrite behaviour,
-`--skip-migrate` disables the auto-adoption, and `--force-config` is still
-accepted (backup+replace is now the default). `--dry-run` prints
-everything it would do. Config goes to `$XDG_CONFIG_HOME/mutt`, skeletons
-to `~/.msmtprc` / `~/.mbsyncrc` / notmuch config, units to
-`~/.config/systemd/user/`.
+`<file>.bak.<timestamp>` next to it, then replaced. `--keep-config`
+restores the old never-overwrite behaviour, `--no-packages` deploys config
+only, and `--force-config` is still accepted (backup+replace is the
+default). Manager-side rewrites additionally back up under
+`~/.config/mutt/backups/<timestamp>/`. `--dry-run` prints everything it
+would do and writes nothing.
+
+Optional but recommended — put the manager on your PATH:
+
+```sh
+ln -s ~/.config/mutt/scripts/mutt-account ~/.local/bin/mutt-account
+mutt-account --help
+```
+
+### 2. Set up the password store (pass + GPG)
+
+Account passwords are stored with [`pass`](https://www.passwordstore.org/),
+encrypted by a GPG keypair. On a fresh machine neither exists yet, so
+omamutt walks you through it — automatically during `./install.sh`
+(skipped with a one-line note when already set up), or any time via:
+
+```sh
+mutt-account setup-pass                # add --key <keyid> to pick among keys
+```
+
+The walker detects whether GPG secret keys exist; if none, it offers to
+generate one (`gpg --full-generate-key`, including the passphrase prompt via
+pinentry), then finishes with `pass init <keyid>`. It is idempotent, and
+non-interactive runs print the equivalent manual commands instead of
+generating anything. Details, the pinentry requirement, and the manual
+equivalent are in [First run: pass/GPG setup](#first-run-passgpg-setup)
+below. `add --store-pass` and `passwd` also check readiness first and offer
+this setup on the spot.
+
+### 3. Add your first account
+
+**a) Fresh setup** — interactive wizard:
+
+```sh
+mutt-account add
+```
+
+It asks for identity (name/email and a short account id used in file names,
+mbsync, and msmtp), IMAP host/user/port/SSL, where passwords live
+(`pass` recommended; plaintext is an opt-in that forces 0600 files), SMTP
+host/port/user (derived defaults; reusing the IMAP pass entry is offered),
+the local Maildir (default `~/Mail/<id>`), and special-folder names
+(sensible defaults are shown). Gmail/Google Workspace hosts are detected
+automatically and get the `[Gmail]/…` folder preset, per-folder mbsync
+channels, and X-GM-RAW search. The account gets the next free F-key **pair**
+(local + direct-IMAP mode, e.g. F1/F2 for the first account — F5 is reserved
+for mail sync, never allocated), a summary is shown for confirmation, and
+passwords are stored if you agree. Everything is generated from the new
+registry at `~/.config/mutt/accounts.d/<id>.account` (see
+[How accounts are stored](#how-accounts-are-stored)); afterwards:
+
+```sh
+mutt-account doctor        # should be clean-ish; see step 4
+mbsync <id>                # initial sync (add prints the exact mbsync_id)
+notmuch new                # index the mail
+```
+
+The same command works non-interactively with flags — see the example in
+[How accounts are stored](#how-accounts-are-stored). Two modes are always
+generated: **local Maildir** (offline, via mbsync) and **direct IMAP**
+(live connection), switchable with the account's two F-keys.
+
+**b) Existing hand-written setup** — adopt it instead of re-creating:
+
+```sh
+./install.sh --migrate     # or just re-run ./install.sh (auto-migrates when
+                           # unmanaged accounts/*.muttrc files are found)
+```
+
+This seeds a registry per account from your existing
+`accounts/*.muttrc`, `~/.mbsyncrc`, `~/.msmtprc`, F-key macros, and default
+account, then regenerates everything in managed form — with backups before
+any write (see [Migration notes](#migration-notes)). One duty afterwards:
+if an account had no `~/.msmtprc` entry, its SMTP host/port were **guessed**
+and marked `smtp_verified = no` (`doctor` warns). Send a test mail from
+that account; if it arrives, flip the flag with `mutt-account edit <id>`
+(set `smtp_verified = yes`).
+
+### 4. Verify and first launch
+
+```sh
+mutt-account doctor        # aim: 0 errors, 0 warnings
+mbsync -a && notmuch new   # or wait for the timer:
+systemctl --user status mbsync.timer
+neomutt                    # F-keys switch accounts; F5 or S syncs mail
+```
+
+`doctor` checks dependencies, config parse (`neomutt -D`), registry drift,
+Maildir presence, and that every `pass` entry exists. Send a test mail from
+each account once — that also proves the SMTP side. Gmail/Google Workspace
+with 2FA needs an [App Password](https://support.google.com/accounts/answer/185833);
+a regular password will be rejected.
+
+### Day-to-day
+
+```sh
+mutt-account list                 # accounts, F-keys, modes
+mutt-account show <id>            # registry for one account (secrets redacted)
+mutt-account edit <id>            # $EDITOR on the registry → validate + regenerate
+mutt-account delete <id>          # removes config; Maildir + pass entries kept
+                                  # (--purge-mail / --purge-pass to remove those too)
+mutt-account passwd <id>          # set/change stored password(s)
+mutt-account setup-pass           # guided pass/GPG setup (idempotent)
+mutt-account update --check       # is a newer omamutt available? (exit 1 = yes)
+mutt-account update               # pull + redeploy (see Updating)
+mutt-account doctor               # health check
+```
+
+### Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `gpg: agent_genkey failed: No pinentry` during setup | A pinentry program is needed for the passphrase prompt. Missing entirely → `./install.sh` installs the `pinentry` package. Binary exists but agent still fails → stale agent (started before pinentry existed), a `pinentry-program` in `gpg-agent.conf` pointing at a missing/GUI/emacs binary, or the `pinentry` wrapper choosing a GUI backend with no reachable display. `setup-pass` now diagnoses which (configured program, `$DISPLAY`, `TERM`, controlling tty), offers a pid-verified agent restart (`gpgconf --kill agent`, falling back to `systemctl --user restart gpg-agent.service` for systemd-supervised agents), then a `pinentry-curses` fallback (probed before retrying). Details in [First run: pass/GPG setup](#first-run-passgpg-setup). |
+| `pass not ready …` from `add`/`passwd` | No GPG secret key and/or no `pass init` yet. Run `mutt-account setup-pass` (guided) — interactive runs offer it automatically. |
+| `doctor` warns `SMTP … unverified` | SMTP was guessed during migration. Send a test mail from the account, then `mutt-account edit <id>` → `smtp_verified = yes`. |
+| Gmail sign-in rejected | With 2FA on, use an App Password for both IMAP and SMTP. |
+| F5 doesn't switch accounts | By design: F5 (and `S`) syncs mail. Accounts use the F-key pairs shown by `mutt-account list` and in the managed block at the top of `~/.config/mutt/muttrc`. |
+| NeoMutt won't start / config error | Run `mutt-account doctor` (it runs a real `neomutt -D` parse). To roll back: restore `<file>.bak.<timestamp>` copies next to each config file, or the manager backups in `~/.config/mutt/backups/<timestamp>/`; `mutt-account regenerate` re-renders all managed files from the registries. |
+| `update` refuses: `uncommitted changes` | Commit or stash in the checkout first, or deploy as-is with `mutt-account update --force`. |
+| Mail not syncing | `systemctl --user status mbsync.timer`, `journalctl --user -u mbsync.service`; manual sync: `mbsync -a && notmuch new`. |
 
 ## Account manager
 
@@ -207,7 +339,7 @@ config/systemd/user/        mbsync.service + mbsync.timer (every 5 min: mbsync -
 
 (Install note: `~/.cache/mutt/headers` is NeoMutt's single-file header cache,
 so the installer creates only its parent directory plus `bodies/`.)
-tests/run-tests.sh          sandbox test suite (fake $HOME, stub pass)
+tests/run-tests.sh          sandbox test suite (fake $HOME, stubbed pass/gpg/pinentry)
 ```
 
 ## Dependencies
@@ -226,9 +358,13 @@ Gmail/Google Workspace accounts need an App Password when 2FA is on.
 ./tests/run-tests.sh
 ```
 
-Runs `install.sh` + `mutt-account` in a throwaway `$HOME` with a stubbed
-`pass`: dry-run writes nothing, install is idempotent, add (incl. Gmail
-preset + plaintext redaction), edit via `$EDITOR`, delete (mail kept),
-duplicate/invalid rejection, F-key allocation skipping F5, and migration of
-a synthetic legacy config — finishing with a real `neomutt -D` parse and
-`mutt-account doctor`.
+Runs `install.sh` + `mutt-account` in a throwaway `$HOME` with stubbed
+`pass`/`gpg`/`pinentry`: dry-run writes nothing, install is idempotent and
+updates templates on re-run (with backups, incl. auto-migrating unmanaged
+legacy config), add (incl. Gmail preset + plaintext redaction), edit via
+`$EDITOR`, delete (mail kept), duplicate/invalid rejection, F-key
+allocation skipping F5, regenerate after drift, guided pass/GPG setup
+(driven over a pty, incl. missing-pinentry, stale-agent, GUI/emacs pinentry
+and `TERM=dumb` cases), self-update from a local git checkout, and
+migration of a synthetic legacy config — finishing with a real
+`neomutt -D` parse and `mutt-account doctor`.

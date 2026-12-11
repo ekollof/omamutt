@@ -693,6 +693,54 @@ gen_count="$(grep -c 'full-generate-key' "$GPG_LOG")"
 [ "$gen_count" = 2 ] && ok "key generation retried exactly once" || fail "generation attempts = $gen_count (want 2)"
 assert_exists "$HOME/.password-store/.gpg-id" "pass initialized after retry"
 
+say "E5: GUI pinentry in agent.conf → curses fallback"
+setup_home "$BASE/homeL"
+MUTT="$HOME/.config/mutt"
+mkdir -p "$BASE/stubbin5" "$HOME/.gnupg"
+cat > "$BASE/stubbin5/gpg" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg $*" >> "$GPG_LOG"
+for a in "$@"; do
+    case "$a" in
+        --list-secret-keys)
+            if [ -f "$HOME/.gnupg/.test-key-generated" ]; then
+                printf 'sec:u:255:22:ABCD1234EFGH5678:1700000000::u:::scESK::::::23::0:\n'
+                printf 'fpr:::::::::ABCDEF0123456789ABCDEF0123456789ABCD1234:\n'
+                printf 'uid:u::::1700000000::X923456789::Alice Example <alice@example.com>::::::::::\n'
+            fi
+            exit 0 ;;
+        --full-generate-key|--quick-generate-key)
+            if grep -q 'pinentry-program.*pinentry-curses' "$HOME/.gnupg/gpg-agent.conf" 2>/dev/null; then
+                touch "$HOME/.gnupg/.test-key-generated"; exit 0
+            fi
+            echo "gpg: agent_genkey failed: No pinentry" >&2
+            echo "Key generation failed: No pinentry" >&2
+            exit 2 ;;
+    esac
+done
+exit 0
+EOF
+printf '#!/usr/bin/env bash\necho "gpgconf $*" >> "$GPG_LOG"\nexit 0\n' > "$BASE/stubbin5/gpgconf"
+chmod +x "$BASE/stubbin5/gpg" "$BASE/stubbin5/gpgconf"
+export PATH="$BASE/stubbin5:$PATH"
+export GPG_LOG="$BASE/gpg5.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
+printf '# agent config\npinentry-program /usr/bin/pinentry-gtk\ndefault-cache-ttl 3600\n' \
+    > "$HOME/.gnupg/gpg-agent.conf"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install L failed"
+PTY_INPUT='y|y|y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
+    >"$BASE/setup-curses.out" 2>&1
+assert_rc 0 "$?" "setup-pass recovers via curses pinentry fallback"
+assert_contains "$BASE/setup-curses.out" 'curses pinentry as a fallback' "curses fallback explained"
+assert_contains "$HOME/.gnupg/gpg-agent.conf" 'pinentry-program .*pinentry-curses' "agent.conf switched to curses"
+[ "$(grep -c '^pinentry-program' "$HOME/.gnupg/gpg-agent.conf")" = 1 ] \
+    && ok "exactly one pinentry-program line after switch" || fail "pinentry-program line count != 1"
+assert_contains "$HOME/.gnupg/gpg-agent.conf" 'default-cache-ttl 3600' "unrelated agent.conf lines preserved"
+ls "$HOME"/.gnupg/gpg-agent.conf.bak.* >/dev/null 2>&1 \
+    && ok "agent.conf backed up before switch" || fail "no agent.conf backup"
+gen_count="$(grep -c 'full-generate-key' "$GPG_LOG")"
+[ "$gen_count" = 3 ] && ok "generation attempted, restarted-retry, curses-retry" || fail "generation attempts = $gen_count (want 3)"
+assert_exists "$HOME/.password-store/.gpg-id" "pass initialized after curses fallback"
+
 # ══ F. self-update from a git checkout ═══════════════════════════════════════
 
 say "F: mutt-account update (local git upstream/checkout)"

@@ -80,7 +80,11 @@ yet, so omamutt walks you through it:
   binary exists — typically a gpg-agent started before pinentry was
   installed (stale state), or a `pinentry-program` in `gpg-agent.conf`
   pointing at a missing/GUI-only binary — `setup-pass` explains this and
-  offers to restart the agent (`gpgconf --kill agent`) and retry once.
+  offers to restart the agent (`gpgconf --kill agent`) and retry; if that
+  still fails (e.g. the `/usr/bin/pinentry` wrapper picks a GUI backend
+  whenever `$DISPLAY` is set, even when no display is reachable from the
+  session), it offers to fall back to `pinentry-curses` in
+  `gpg-agent.conf` (backed up first) and retry again.
 
 Manual equivalent:
 

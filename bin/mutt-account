@@ -1023,6 +1023,20 @@ PINENTRY_CANDIDATES = ["pinentry", "pinentry-curses", "pinentry-tty",
                        "pinentry-emacs", "pinentry-bemenu"]
 
 
+def _conf_pinentry_program():
+    """`pinentry-program` from gpg-agent.conf, or None if unset/unreadable."""
+    conf = Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg") / "gpg-agent.conf"
+    try:
+        for line in conf.read_text().splitlines():
+            s = line.strip()
+            if s.startswith("pinentry-program"):
+                parts = s.split(None, 1)
+                return parts[1].strip().strip('"') if len(parts) == 2 else ""
+    except OSError:
+        pass
+    return None
+
+
 def _pinentry_available() -> bool:
     """True if gpg-agent can find a pinentry program to prompt with.
 
@@ -1030,18 +1044,10 @@ def _pinentry_available() -> bool:
     standard pinentry binary on PATH counts (the core `pinentry` package
     ships all variants, defaulting to curses at /usr/bin/pinentry).
     """
-    conf = Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg") / "gpg-agent.conf"
-    try:
-        for line in conf.read_text().splitlines():
-            s = line.strip()
-            if s.startswith("pinentry-program"):
-                parts = s.split(None, 1)
-                if len(parts) == 2:
-                    prog = parts[1].strip().strip('"')
-                    p = Path(prog).expanduser()
-                    return p.is_file() or shutil.which(str(p)) is not None
-    except OSError:
-        pass
+    prog = _conf_pinentry_program()
+    if prog is not None:
+        p = Path(prog).expanduser()
+        return p.is_file() or shutil.which(str(p)) is not None
     return any(shutil.which(c) for c in PINENTRY_CANDIDATES)
 
 
@@ -1135,35 +1141,85 @@ def do_setup_pass(args) -> bool:
     return True
 
 
+def _switch_agent_to_curses_pinentry() -> bool:
+    """Point gpg-agent at pinentry-curses in gpg-agent.conf (backing up first).
+
+    Sidesteps the usual failure chain: the configured/default pinentry is a
+    GUI variant (or the /usr/bin/pinentry wrapper picks one because $DISPLAY
+    is set) but no usable display is reachable from this session, so the
+    agent reports a bare "No pinentry". Curses works in any terminal.
+    """
+    curses = shutil.which("pinentry-curses")
+    if not curses:
+        return False
+    conf = Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg") / "gpg-agent.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    if conf.is_file():
+        backup = conf.with_name(
+            conf.name + ".bak." + datetime.now().strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(conf, backup)
+        print(f"  (backed up {conf} -> {backup})")
+        lines = [l for l in conf.read_text().splitlines()
+                 if not l.strip().startswith("pinentry-program")]
+    else:
+        lines = []
+    lines.append(f"pinentry-program {curses}")
+    conf.write_text("\n".join(lines) + "\n")
+    subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
+    return True
+
+
 def _retry_genkey_after_agent_restart(args, interactive) -> int:
-    """Diagnose a failed key generation and offer one agent-restart retry.
+    """Diagnose a failed key generation and offer agent-restart / curses retries.
 
     Covers the false-positive case: a pinentry binary exists on PATH (so the
     pre-flight passed) but the running gpg-agent still cannot launch its
     configured/default pinentry — e.g. the agent was started before pinentry
     was installed (stale state), `pinentry-program` in gpg-agent.conf points
     at a missing or GUI-only binary (GUI variants need $DISPLAY; the curses
-    default works everywhere, incl. ssh/tmux), or the agent's compiled-in
-    default pinentry path does not exist on this system.
+    default works everywhere, incl. ssh/tmux), the /usr/bin/pinentry wrapper
+    picks a GUI backend that cannot open the display, or the agent's
+    compiled-in default pinentry path does not exist on this system.
     """
     print("Key generation failed (see the gpg error above).")
     if not _pinentry_available():
         print(PINENTRY_HINT)
         return 1
     variants = [c for c in PINENTRY_CANDIDATES if shutil.which(c)]
+    configured = _conf_pinentry_program()
+    display = ("set" if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+               else "unset")
     print("A pinentry program exists (" + ", ".join(variants) + "), so gpg-agent "
           "probably could not use it. Common causes: the agent was started before "
           "pinentry was installed (stale state), `pinentry-program` in "
           "~/.gnupg/gpg-agent.conf points at a missing/GUI binary (GUI variants "
-          "need $DISPLAY), or the agent's compiled-in default pinentry path "
-          "does not exist on this system.")
-    print("Remedy: restart the agent so it re-reads its configuration:\n"
+          "need a reachable display), the pinentry wrapper picks a GUI backend "
+          "that cannot open the display, or the agent's compiled-in default "
+          "pinentry path does not exist on this system.\n"
+          f"  configured pinentry-program: {configured or '(agent default)'}; "
+          f"$DISPLAY/$WAYLAND_DISPLAY: {display}")
+    print("Remedy 1: restart the agent so it re-reads its configuration:\n"
           "  gpgconf --kill agent")
     if interactive and (args.yes or prompt_yn(
             "Restart gpg-agent and retry key generation?", True)):
         subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
         print("Retrying `gpg --full-generate-key` ...")
-        return subprocess.run(["gpg", "--full-generate-key"]).returncode
+        if subprocess.run(["gpg", "--full-generate-key"]).returncode == 0:
+            return 0
+        print("Still failing after the agent restart — trying the curses pinentry "
+              "as a fallback (works in any terminal, no display needed).")
+    else:
+        print(PINENTRY_HINT)
+        return 1
+    curses = shutil.which("pinentry-curses")
+    if curses and (configured is None or Path(configured).name != "pinentry-curses"):
+        print(f"Remedy 2: point gpg-agent at {curses} in gpg-agent.conf "
+              f"(backed up first), restart the agent, and retry.")
+        if interactive and (args.yes or prompt_yn(
+                "Switch gpg-agent to pinentry-curses and retry?", True)):
+            if _switch_agent_to_curses_pinentry():
+                print("Retrying `gpg --full-generate-key` ...")
+                return subprocess.run(["gpg", "--full-generate-key"]).returncode
     print(PINENTRY_HINT)
     return 1
 

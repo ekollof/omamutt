@@ -65,6 +65,34 @@ EOF
 chmod +x "$BASE/stubbin/gpg"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$BASE/stubbin/pinentry"
 chmod +x "$BASE/stubbin/pinentry"
+cat > "$BASE/stubbin/gpg-connect-agent" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg-connect-agent $*" >> "$GPG_LOG"
+pf="$HOME/.gnupg/.test-agent-pid"
+mkdir -p "$HOME/.gnupg"
+[ -f "$pf" ] || echo 4242 > "$pf"
+echo "D $(cat "$pf")"; echo "OK"; exit 0
+EOF
+cat > "$BASE/stubbin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$GPG_LOG"
+case "$*" in
+    *restart*gpg-agent*)
+        pf="$HOME/.gnupg/.test-agent-pid"; mkdir -p "$HOME/.gnupg"
+        [ -f "$pf" ] || echo 4242 > "$pf"
+        echo $(( $(cat "$pf") + 1 )) > "$pf" ;;
+esac
+exit 0
+EOF
+cat > "$BASE/stubbin/pinentry-curses" <<'EOF'
+#!/usr/bin/env bash
+echo "pinentry-curses $*" >> "$GPG_LOG"
+echo "OK Pleased to meet you"
+read -r _line || true
+echo "OK closing connection"
+exit 0
+EOF
+chmod +x "$BASE/stubbin/gpg-connect-agent" "$BASE/stubbin/systemctl" "$BASE/stubbin/pinentry-curses"
 
 setup_home() { # <dir>
     export HOME="$1"
@@ -785,6 +813,53 @@ kill_count="$(grep -c 'gpgconf --kill agent' "$GPG_LOG")"
 [ "$kill_count" = 1 ] && ok "agent restarted once (curses switch only)" || fail "agent kills = $kill_count (want 1)"
 assert_contains "$HOME/.gnupg/gpg-agent.conf" 'pinentry-curses' "agent.conf switched from emacs to curses"
 assert_exists "$HOME/.password-store/.gpg-id" "pass initialized after emacs→curses fallback"
+
+say "E7: systemd-supervised agent ignores gpgconf kill → systemctl restart"
+setup_home "$BASE/homeN"
+MUTT="$HOME/.config/mutt"
+mkdir -p "$BASE/stubbin7" "$HOME/.gnupg"
+cat > "$BASE/stubbin7/gpg" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg $*" >> "$GPG_LOG"
+pf="$HOME/.gnupg/.test-agent-pid"
+for a in "$@"; do
+    case "$a" in
+        --list-secret-keys)
+            if [ -f "$HOME/.gnupg/.test-key-generated" ]; then
+                printf 'sec:u:255:22:ABCD1234EFGH5678:1700000000::u:::scESK::::::23::0:\n'
+                printf 'fpr:::::::::ABCDEF0123456789ABCDEF0123456789ABCD1234:\n'
+                printf 'uid:u::::1700000000::X923456789::Alice Example <alice@example.com>::::::::::\n'
+            fi
+            exit 0 ;;
+        --full-generate-key|--quick-generate-key)
+            if grep -q 'pinentry-program.*pinentry-curses' "$HOME/.gnupg/gpg-agent.conf" 2>/dev/null \
+               && [ "$(cat "$pf" 2>/dev/null)" != "4242" ]; then
+                touch "$HOME/.gnupg/.test-key-generated"; exit 0
+            fi
+            echo "gpg: agent_genkey failed: No pinentry" >&2
+            echo "Key generation failed: No pinentry" >&2
+            exit 2 ;;
+    esac
+done
+exit 0
+EOF
+printf '#!/usr/bin/env bash\necho "gpgconf $*" >> "$GPG_LOG"\nexit 0\n' > "$BASE/stubbin7/gpgconf"
+chmod +x "$BASE/stubbin7/gpg" "$BASE/stubbin7/gpgconf"
+export PATH="$BASE/stubbin7:$PATH"
+export GPG_LOG="$BASE/gpg7.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
+printf 'pinentry-program /usr/bin/pinentry-gtk\n' > "$HOME/.gnupg/gpg-agent.conf"
+echo 4242 > "$HOME/.gnupg/.test-agent-pid"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install N failed"
+DISPLAY=:0 PTY_INPUT='y|y|y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
+    >"$BASE/setup-supervised.out" 2>&1
+assert_rc 0 "$?" "setup-pass recovers with supervised agent (systemctl restart)"
+assert_contains "$GPG_LOG" 'systemctl --user restart gpg-agent.service' "walker restarted agent via systemctl"
+kill_count="$(grep -c 'gpgconf --kill agent' "$GPG_LOG")"
+[ "$kill_count" = 2 ] && ok "gpgconf kill tried before systemctl fallback (twice)" || fail "gpgconf kills = $kill_count (want 2)"
+gen_count="$(grep -c 'full-generate-key' "$GPG_LOG")"
+[ "$gen_count" = 3 ] && ok "generation: initial + restart-retry + curses-retry" || fail "generation attempts = $gen_count (want 3)"
+assert_contains "$HOME/.gnupg/gpg-agent.conf" 'pinentry-curses' "agent.conf switched to curses (supervised)"
+assert_exists "$HOME/.password-store/.gpg-id" "pass initialized after supervised-agent recovery"
 
 # ══ F. self-update from a git checkout ═══════════════════════════════════════
 

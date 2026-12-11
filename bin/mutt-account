@@ -1187,6 +1187,38 @@ def do_setup_pass(args) -> bool:
     return True
 
 
+def _agent_pid():
+    """Current gpg-agent pid via assuan GETINFO, or None if unavailable."""
+    try:
+        out = subprocess.run(["gpg-connect-agent", "GETINFO pid", "/bye"],
+                             capture_output=True, text=True, timeout=10).stdout
+        for line in out.splitlines():
+            if line.startswith("D "):
+                return int(line.split()[1])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def _restart_gpg_agent() -> bool:
+    """Restart gpg-agent and verify by pid change.
+
+    `gpgconf --kill agent` alone is not enough: systemd-supervised agents
+    (socket-activated gpg-agent.service) may ignore it and keep running
+    with the old configuration cached. Fall back to systemctl and verify
+    via GETINFO pid either way.
+    """
+    before = _agent_pid()
+    subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
+    after = _agent_pid()
+    if after is not None and after != before:
+        return True
+    subprocess.run(["systemctl", "--user", "restart", "gpg-agent.service"],
+                   capture_output=True)
+    after = _agent_pid()
+    return after is not None and after != before
+
+
 def _switch_agent_to_curses_pinentry() -> bool:
     """Point gpg-agent at pinentry-curses in gpg-agent.conf (backing up first).
 
@@ -1211,7 +1243,7 @@ def _switch_agent_to_curses_pinentry() -> bool:
         lines = []
     lines.append(f"pinentry-program {curses}")
     conf.write_text("\n".join(lines) + "\n")
-    subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
+    _restart_gpg_agent()
     return True
 
 
@@ -1259,15 +1291,19 @@ def _retry_genkey_after_agent_restart(args, interactive) -> int:
     do_restart_retry = not is_emacs and not (is_gui and not display_set)
     if do_restart_retry:
         print("Remedy 1: restart the agent so it re-reads its configuration:\n"
-              "  gpgconf --kill agent")
+              "  gpgconf --kill agent   (systemd-supervised agents may ignore it; "
+              "then: systemctl --user restart gpg-agent.service)")
         if interactive and (args.yes or prompt_yn(
                 "Restart gpg-agent and retry key generation?", True)):
-            subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
-            print("Retrying `gpg --full-generate-key` ...")
-            if _run_genkey() == 0:
-                return 0
-            print("Still failing after the agent restart — trying the curses pinentry "
-                  "as a fallback (works in any terminal, no display needed).")
+            if _restart_gpg_agent():
+                print("Retrying `gpg --full-generate-key` ...")
+                if _run_genkey() == 0:
+                    return 0
+                print("Still failing after the agent restart — trying the curses pinentry "
+                      "as a fallback (works in any terminal, no display needed).")
+            else:
+                print("Note: the agent did not actually restart (pid unchanged) — "
+                      "continuing to the curses fallback below.")
         else:
             print(PINENTRY_HINT)
             return 1
@@ -2366,11 +2402,15 @@ def main(argv=None):
     cmd = args.cmd
     if cmd in ("add", "edit", "delete", "migrate", "regenerate", "setup-pass"):
         lock()
-    {"list": cmd_list, "show": cmd_show, "add": cmd_add, "edit": cmd_edit,
-     "delete": cmd_delete, "passwd": cmd_passwd, "setup-pass": cmd_setup_pass,
-     "update": cmd_update,
-     "regenerate": cmd_regenerate, "migrate": cmd_migrate,
-     "doctor": cmd_doctor}[cmd](args)
+    try:
+        {"list": cmd_list, "show": cmd_show, "add": cmd_add, "edit": cmd_edit,
+         "delete": cmd_delete, "passwd": cmd_passwd, "setup-pass": cmd_setup_pass,
+         "update": cmd_update,
+         "regenerate": cmd_regenerate, "migrate": cmd_migrate,
+         "doctor": cmd_doctor}[cmd](args)
+    except KeyboardInterrupt:
+        print("\nmutt-account: interrupted", file=sys.stderr)
+        sys.exit(130)
 
 
 if __name__ == "__main__":

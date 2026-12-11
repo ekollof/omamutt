@@ -87,7 +87,10 @@ yet, so omamutt walks you through it:
   pinentry server), it offers to fall back to `pinentry-curses` in
   `gpg-agent.conf` (backed up first), probes it with an Assuan handshake,
   and retries generation only if the probe succeeds. Generation runs with
-  a sane `TERM` (`dumb`/unset is upgraded for the subprocess).
+  a sane `TERM` (`dumb`/unset is upgraded for the subprocess). Agent
+  restarts are verified by pid (`GETINFO pid`): systemd-supervised agents
+  that ignore `gpgconf --kill agent` are restarted via
+  `systemctl --user restart gpg-agent.service` instead.
 
 Manual equivalent:
 

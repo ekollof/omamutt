@@ -60,6 +60,7 @@ PACKAGES=(
     notmuch     # indexing/search (Maildir database at ~/Mail)
     pass        # password store (account passwords)
     gnupg       # pass backend
+    pinentry    # passphrase prompts for gpg/pass (curses by default; gtk/qt/gnome3 included)
     neovim      # editor (compose, view source)
     elinks      # HTML mail rendering (mailcap + view-html)
     urlscan     # extract/open URLs from messages

@@ -63,6 +63,8 @@ done
 exit 0
 EOF
 chmod +x "$BASE/stubbin/gpg"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$BASE/stubbin/pinentry"
+chmod +x "$BASE/stubbin/pinentry"
 
 setup_home() { # <dir>
     export HOME="$1"
@@ -610,6 +612,34 @@ setup_home "$BASE/homeH"
 export PATH="$BASE/stubbin2:$PATH"
 "$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install H failed"
 assert_not_exists "$HOME/.password-store/.gpg-id" "--skip-pass-setup leaves pass untouched"
+
+say "E3: missing pinentry blocks key generation with a remedy"
+setup_home "$BASE/homeI"
+MUTT="$HOME/.config/mutt"
+export PATH="$BASE/stubbin2:$PATH"
+export GPG_LOG="$BASE/gpg3.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
+mkdir -p "$HOME/.gnupg"
+printf 'pinentry-program /nonexistent/pinentry-missing\n' > "$HOME/.gnupg/gpg-agent.conf"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install I failed"
+MA add --id demo --realname "Demo User" --email demo@example.com \
+    --imap-host imap.example.com --imap-user demo \
+    --smtp-host smtp.example.com --smtp-user demo \
+    --yes --no-store-pass </dev/null >/dev/null 2>&1 || fail "add demo (I) failed"
+PTY_INPUT='y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
+    >"$BASE/setup-nopinentry.out" 2>&1
+assert_rc 1 "$?" "setup-pass refuses to generate without pinentry"
+assert_contains "$BASE/setup-nopinentry.out" 'pacman -S pinentry' "pinentry remedy printed"
+assert_not_contains "$GPG_LOG" 'full-generate-key' "generation not attempted without pinentry"
+doctor_out="$(MA doctor </dev/null 2>&1)"
+case "$doctor_out" in
+    *pinentry*) ok "doctor warns about missing pinentry" ;;
+    *) fail "doctor did not warn about pinentry" ;;
+esac
+rm "$HOME/.gnupg/gpg-agent.conf"
+PTY_INPUT='y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
+    >/dev/null 2>&1
+assert_rc 0 "$?" "setup-pass works once pinentry is available again"
+assert_exists "$HOME/.password-store/.gpg-id" "keypair + pass init completed after pinentry fix"
 
 # ══ F. self-update from a git checkout ═══════════════════════════════════════
 

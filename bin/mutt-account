@@ -1018,6 +1018,42 @@ def _pass_initialized() -> bool:
     return (_pass_store_dir() / ".gpg-id").is_file()
 
 
+PINENTRY_CANDIDATES = ["pinentry", "pinentry-curses", "pinentry-tty",
+                       "pinentry-gtk", "pinentry-qt", "pinentry-gnome3",
+                       "pinentry-emacs", "pinentry-bemenu"]
+
+
+def _pinentry_available() -> bool:
+    """True if gpg-agent can find a pinentry program to prompt with.
+
+    An explicit `pinentry-program` in gpg-agent.conf wins; otherwise any
+    standard pinentry binary on PATH counts (the core `pinentry` package
+    ships all variants, defaulting to curses at /usr/bin/pinentry).
+    """
+    conf = Path(os.environ.get("GNUPGHOME") or Path.home() / ".gnupg") / "gpg-agent.conf"
+    try:
+        for line in conf.read_text().splitlines():
+            s = line.strip()
+            if s.startswith("pinentry-program"):
+                parts = s.split(None, 1)
+                if len(parts) == 2:
+                    prog = parts[1].strip().strip('"')
+                    p = Path(prog).expanduser()
+                    return p.is_file() or shutil.which(str(p)) is not None
+    except OSError:
+        pass
+    return any(shutil.which(c) for c in PINENTRY_CANDIDATES)
+
+
+PINENTRY_HINT = (
+    "No pinentry program found — GnuPG cannot prompt for a passphrase "
+    "without one (`gpg: agent_genkey failed: No pinentry`). Install one:\n"
+    "  sudo pacman -S pinentry     # curses dialog by default (works over ssh/tmux);\n"
+    "                              # the same package ships gtk/qt/gnome3 variants\n"
+    "…or just run ./install.sh, which installs pinentry automatically."
+)
+
+
 def do_setup_pass(args) -> bool:
     """Guided pass/GPG setup. Returns True when pass is ready (or in dry-run)."""
     dry = args.dry
@@ -1032,6 +1068,10 @@ def do_setup_pass(args) -> bool:
         if dry:
             print("  [dry-run] would run: gpg --full-generate-key, then pass init <keyid>")
             return True
+        if not _pinentry_available():
+            print(PINENTRY_HINT)
+            print(PASS_SETUP_MANUAL)
+            return False
         if not interactive:
             print(PASS_SETUP_MANUAL)
             return False
@@ -1108,11 +1148,15 @@ def ensure_pass_ready(args):
     if sys.stdin.isatty() and prompt_yn("Run the guided pass/GPG setup now?", True):
         if do_setup_pass(args):
             return
+    extra = ""
+    if not _pinentry_available():
+        extra = ("\n(no pinentry program found either — passphrase prompts will "
+                 "fail: sudo pacman -S pinentry, or run ./install.sh)")
     die("pass not ready — run the guided setup:\n"
         "  mutt-account setup-pass\n"
         "or manually:\n"
         "  gpg --full-generate-key\n"
-        "  pass init <keyid>")
+        "  pass init <keyid>" + extra)
 
 
 def cmd_setup_pass(args):
@@ -2003,6 +2047,10 @@ def cmd_doctor(args):
             elif not _pass_initialized():
                 warn("`pass` not initialized (no .gpg-id) — "
                      "run `mutt-account setup-pass`")
+            if not _pinentry_available():
+                warn("no pinentry program found — GPG passphrase prompts will "
+                     "fail (`gpg: agent_genkey failed: No pinentry`); install "
+                     "one: sudo pacman -S pinentry (./install.sh does this)")
         seen = {}
         for aid, reg in accounts.items():
             try:

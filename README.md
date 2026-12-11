@@ -70,6 +70,12 @@ yet, so omamutt walks you through it:
   the equivalent manual commands instead of generating anything.
 - `add --store-pass` and `passwd` check readiness first and offer the same
   guided setup on the spot; `doctor` warns while pass/GPG isn't ready.
+- Key generation also needs a **pinentry** program for the passphrase prompt
+  (without one gpg fails with `agent_genkey failed: No pinentry`).
+  `install.sh` installs the `pinentry` package (curses dialog by default —
+  works over ssh/tmux; gtk/qt/gnome3 variants ship in the same package),
+  `setup-pass` detects a missing/broken pinentry before attempting
+  generation and prints the remedy, and `doctor` warns about it too.
 
 Manual equivalent:
 
@@ -191,7 +197,7 @@ tests/run-tests.sh          sandbox test suite (fake $HOME, stub pass)
 
 ## Dependencies
 
-`neomutt`, `isync` (mbsync), `msmtp`, `notmuch`, `pass`, `gnupg`, `neovim`,
+`neomutt`, `isync` (mbsync), `msmtp`, `notmuch`, `pass`, `gnupg`, `pinentry`, `neovim`,
 `elinks`, `urlscan`, `chafa`, `libnotify`, `xdg-utils`, `poppler`, `python3`
 — all installed by `install.sh` via `pacman -S --needed` on Arch/Omarchy.
 

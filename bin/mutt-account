@@ -1081,8 +1081,9 @@ def do_setup_pass(args) -> bool:
         print("Running `gpg --full-generate-key` — follow its prompts "
               "(a passphrase is recommended; pass caches it via gpg-agent).")
         if subprocess.run(["gpg", "--full-generate-key"]).returncode != 0:
-            print(PASS_SETUP_MANUAL)
-            return False
+            if _retry_genkey_after_agent_restart(args, interactive) != 0:
+                print(PASS_SETUP_MANUAL)
+                return False
         keys = _gpg_secret_keys()
         if not keys:
             print("Key generation finished but no secret key is visible yet.")
@@ -1132,6 +1133,39 @@ def do_setup_pass(args) -> bool:
     print("`pass` is set up. Store account passwords with "
           "`mutt-account passwd <id>` (or add --store-pass when adding accounts).")
     return True
+
+
+def _retry_genkey_after_agent_restart(args, interactive) -> int:
+    """Diagnose a failed key generation and offer one agent-restart retry.
+
+    Covers the false-positive case: a pinentry binary exists on PATH (so the
+    pre-flight passed) but the running gpg-agent still cannot launch its
+    configured/default pinentry — e.g. the agent was started before pinentry
+    was installed (stale state), `pinentry-program` in gpg-agent.conf points
+    at a missing or GUI-only binary (GUI variants need $DISPLAY; the curses
+    default works everywhere, incl. ssh/tmux), or the agent's compiled-in
+    default pinentry path does not exist on this system.
+    """
+    print("Key generation failed (see the gpg error above).")
+    if not _pinentry_available():
+        print(PINENTRY_HINT)
+        return 1
+    variants = [c for c in PINENTRY_CANDIDATES if shutil.which(c)]
+    print("A pinentry program exists (" + ", ".join(variants) + "), so gpg-agent "
+          "probably could not use it. Common causes: the agent was started before "
+          "pinentry was installed (stale state), `pinentry-program` in "
+          "~/.gnupg/gpg-agent.conf points at a missing/GUI binary (GUI variants "
+          "need $DISPLAY), or the agent's compiled-in default pinentry path "
+          "does not exist on this system.")
+    print("Remedy: restart the agent so it re-reads its configuration:\n"
+          "  gpgconf --kill agent")
+    if interactive and (args.yes or prompt_yn(
+            "Restart gpg-agent and retry key generation?", True)):
+        subprocess.run(["gpgconf", "--kill", "agent"], capture_output=True)
+        print("Retrying `gpg --full-generate-key` ...")
+        return subprocess.run(["gpg", "--full-generate-key"]).returncode
+    print(PINENTRY_HINT)
+    return 1
 
 
 def ensure_pass_ready(args):

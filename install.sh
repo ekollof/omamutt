@@ -179,6 +179,12 @@ fi
 
 if [ "$SKIP_PASS_SETUP" = yes ]; then
     say "── pass setup skipped (--skip-pass-setup)"
+elif ! command -v pinentry >/dev/null 2>&1; then
+    # gpg-agent's compiled-in default is the `pinentry` binary specifically;
+    # a lone variant (pinentry-curses/-gtk/…) does not satisfy it.
+    warn "pinentry not found on PATH after the package step — gpg passphrase prompts will fail."
+    warn "Install it (re-run install.sh interactively, or):  sudo pacman -S pinentry"
+    warn "Then run the guided setup:  $SCRIPT_DIR/bin/mutt-account setup-pass"
 elif ! command -v pass >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
     warn "pass/gnupg not available yet — skipping guided setup; after installing dependencies run:"
     warn "  $SCRIPT_DIR/bin/mutt-account setup-pass"

@@ -76,6 +76,11 @@ yet, so omamutt walks you through it:
   works over ssh/tmux; gtk/qt/gnome3 variants ship in the same package),
   `setup-pass` detects a missing/broken pinentry before attempting
   generation and prints the remedy, and `doctor` warns about it too.
+  If generation still fails with `No pinentry` even though a pinentry
+  binary exists — typically a gpg-agent started before pinentry was
+  installed (stale state), or a `pinentry-program` in `gpg-agent.conf`
+  pointing at a missing/GUI-only binary — `setup-pass` explains this and
+  offers to restart the agent (`gpgconf --kill agent`) and retry once.
 
 Manual equivalent:
 

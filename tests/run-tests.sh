@@ -641,6 +641,53 @@ PTY_INPUT='y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-accou
 assert_rc 0 "$?" "setup-pass works once pinentry is available again"
 assert_exists "$HOME/.password-store/.gpg-id" "keypair + pass init completed after pinentry fix"
 
+say "E4: stale-agent 'No pinentry' failure → guided restart + retry"
+setup_home "$BASE/homeJ"
+MUTT="$HOME/.config/mutt"
+mkdir -p "$BASE/stubbin3" "$HOME/.gnupg"
+cat > "$BASE/stubbin3/gpg" <<'EOF'
+#!/usr/bin/env bash
+echo "gpg $*" >> "$GPG_LOG"
+for a in "$@"; do
+    case "$a" in
+        --list-secret-keys)
+            if [ -f "$HOME/.gnupg/.test-key-generated" ]; then
+                printf 'sec:u:255:22:ABCD1234EFGH5678:1700000000::u:::scESK::::::23::0:\n'
+                printf 'fpr:::::::::ABCDEF0123456789ABCDEF0123456789ABCD1234:\n'
+                printf 'uid:u::::1700000000::X923456789::Alice Example <alice@example.com>::::::::::\n'
+            fi
+            exit 0 ;;
+        --full-generate-key|--quick-generate-key)
+            if [ -f "$HOME/.gnupg/.test-agent-stale" ]; then
+                echo "gpg: agent_genkey failed: No pinentry" >&2
+                echo "Key generation failed: No pinentry" >&2
+                exit 2
+            fi
+            touch "$HOME/.gnupg/.test-key-generated"; exit 0 ;;
+    esac
+done
+exit 0
+EOF
+cat > "$BASE/stubbin3/gpgconf" <<'EOF'
+#!/usr/bin/env bash
+echo "gpgconf $*" >> "$GPG_LOG"
+rm -f "$HOME/.gnupg/.test-agent-stale"
+exit 0
+EOF
+chmod +x "$BASE/stubbin3/gpg" "$BASE/stubbin3/gpgconf"
+export PATH="$BASE/stubbin3:$PATH"
+export GPG_LOG="$BASE/gpg4.log"; : > "$GPG_LOG"; : > "$PASS_LOG"
+touch "$HOME/.gnupg/.test-agent-stale"
+"$REPO/install.sh" --no-packages --yes --skip-pass-setup </dev/null >/dev/null 2>&1 || fail "install J failed"
+PTY_INPUT='y|y|y' python3 "$BASE/ptyrun.py" "$HOME/.config/mutt/scripts/mutt-account" setup-pass \
+    >"$BASE/setup-stale.out" 2>&1
+assert_rc 0 "$?" "setup-pass recovers from stale-agent pinentry failure"
+assert_contains "$BASE/setup-stale.out" 'gpgconf --kill agent' "stale-agent remedy explained"
+assert_contains "$GPG_LOG" 'gpgconf --kill agent' "walker restarted gpg-agent"
+gen_count="$(grep -c 'full-generate-key' "$GPG_LOG")"
+[ "$gen_count" = 2 ] && ok "key generation retried exactly once" || fail "generation attempts = $gen_count (want 2)"
+assert_exists "$HOME/.password-store/.gpg-id" "pass initialized after retry"
+
 # ══ F. self-update from a git checkout ═══════════════════════════════════════
 
 say "F: mutt-account update (local git upstream/checkout)"

@@ -1,0 +1,1883 @@
+#!/usr/bin/env python3
+"""mutt-account — add/edit/delete/list NeoMutt mail accounts.
+
+Single source of truth per account: ~/.config/mutt/accounts.d/<id>.account
+(plain `key = value` lines, safe to edit in $EDITOR). From that registry
+this tool generates everything else:
+
+  ~/.config/mutt/accounts/<id>.muttrc        (local Maildir mode)
+  ~/.config/mutt/accounts/<id>-imap.muttrc   (direct IMAP mode)
+  ~/.config/mutt/muttrc                      (managed F-key/pin/default block)
+  ~/.config/mutt/virtual-mailboxes.muttrc    (regenerated wholly)
+  ~/.mbsyncrc                                (managed per-account section)
+  ~/.msmtprc                                 (managed per-account section)
+
+Every file written is backed up first to ~/.config/mutt/backups/<timestamp>/
+and writes are atomic (temp file + rename). `--dry-run` prints diffs and
+changes nothing. Passwords live in `pass` by default (pass_mode = pass);
+plaintext mode exists for parity with the old add-account script and
+forces 0600 on everything it touches.
+
+Usage:
+  mutt-account list
+  mutt-account show <id>
+  mutt-account add [--interactive] [--id ID] [--email Mail] ...
+  mutt-account edit <id>                 # opens the registry in $EDITOR
+  mutt-account delete <id> [--purge-mail] [--purge-pass]
+  mutt-account passwd <id> [--imap|--smtp]
+  mutt-account regenerate                # re-render all generated files from registries
+  mutt-account migrate [--force]         # adopt pre-existing hand-written config
+  mutt-account doctor                    # validate deps, parse, drift, pass entries
+
+Global flags (before the subcommand): --dry-run, --yes
+"""
+
+import argparse
+import difflib
+import fcntl
+import getpass
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+# ── paths ────────────────────────────────────────────────────────────────────
+
+def _mutt_dir() -> Path:
+    env = os.environ.get("MUTT_CONFIG_DIR")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(xdg) / "mutt") if xdg else (Path.home() / ".config" / "mutt")
+
+
+MUTT_DIR = _mutt_dir()
+ACCOUNTS_DIR = MUTT_DIR / "accounts"
+REG_DIR = MUTT_DIR / "accounts.d"
+MUTTRC = MUTT_DIR / "muttrc"
+VBOX = MUTT_DIR / "virtual-mailboxes.muttrc"
+MBSYNCRC = Path(os.environ.get("MBSYNCRC") or Path.home() / ".mbsyncrc").expanduser()
+MSMTPRC = Path(os.environ.get("MSMTPRC") or Path.home() / ".msmtprc").expanduser()
+BACKUP_ROOT = MUTT_DIR / "backups"
+
+MARKER_START = "# >>> omamutt accounts >>>"
+MARKER_END = "# <<< omamutt accounts <<<"
+# F5 is taken by the "sync mail" macro in muttrc; never allocate it.
+FKEY_CANDIDATES = [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12]
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+EMAIL_RE = re.compile(r"^[^@\s\"']+@[^@\s\"']+$")
+
+STD_FOLDER_KEYS = {  # shortcut key -> (local field, imap field, label)
+    "gi": ("local_inbox", "imap_inbox", "Inbox"),
+    "gd": ("local_drafts", "imap_drafts", "Drafts"),
+    "gs": ("local_junk", "imap_junk", "Junk/Spam"),
+    "gt": ("local_trash", "imap_trash", "Trash"),
+    "ga": ("local_archive", "imap_archive", "Archive"),
+    "gS": ("local_sent", "imap_sent", "Sent"),
+}
+STD_KEY_ORDER = ["gi", "gd", "gs", "gt", "ga", "gS"]
+
+FIELD_ORDER = [
+    "realname", "email", "default", "local", "imap",
+    "maildir", "notmuch_path", "mbsync_id",
+    "imap_host", "imap_port", "imap_user", "imap_ssl", "imap_search", "imap_pipeline_depth",
+    "smtp_host", "smtp_port", "smtp_user", "smtp_verified",
+    "pass_mode", "pass_imap", "pass_smtp", "imap_pass_plain", "smtp_pass_plain",
+    "sync_style", "channel_map",
+    "local_inbox", "local_drafts", "local_junk", "local_trash",
+    "local_archive", "local_sent", "local_record",
+    "imap_inbox", "imap_drafts", "imap_junk", "imap_trash",
+    "imap_archive", "imap_sent", "imap_record",
+    "extra_folders", "local_shortcuts", "imap_shortcuts",
+    "fkey_local", "fkey_imap",
+]
+
+DEFAULTS = {
+    "realname": "", "email": "", "default": "no", "local": "yes", "imap": "yes",
+    "maildir": "", "notmuch_path": "", "mbsync_id": "",
+    "imap_host": "", "imap_port": "993", "imap_user": "",
+    "imap_ssl": "IMAPS", "imap_search": "standard", "imap_pipeline_depth": "",
+    "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_verified": "yes",
+    "pass_mode": "pass", "pass_imap": "", "pass_smtp": "",
+    "imap_pass_plain": "", "smtp_pass_plain": "",
+    "sync_style": "patterns", "channel_map": "",
+    "local_inbox": "Inbox", "local_drafts": "Drafts", "local_junk": "Junk",
+    "local_trash": "Trash", "local_archive": "Archives",
+    "local_sent": "Sent", "local_record": "",
+    "imap_inbox": "INBOX", "imap_drafts": "Drafts", "imap_junk": "Junk",
+    "imap_trash": "Trash", "imap_archive": "Archives",
+    "imap_sent": "Sent", "imap_record": "",
+    "extra_folders": "",
+    "local_shortcuts": "gi,gd,gs,gt,ga,gS",
+    "imap_shortcuts": "gi,gd,gs,gt,ga,gS",
+    "fkey_local": "0", "fkey_imap": "0",
+}
+
+
+def die(msg):
+    print(f"mutt-account: error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def expand(p: str) -> Path:
+    return Path(p).expanduser()
+
+
+def display_path(p: str) -> str:
+    """~/Mail/x form for generated mutt files when under $HOME."""
+    exp = expand(p)
+    try:
+        rel = exp.relative_to(Path.home())
+        return "~/" + str(rel) if str(rel) != "." else "~"
+    except ValueError:
+        return str(exp)
+
+
+def esc_spaces(s: str) -> str:
+    return s.replace("\\", "\\\\").replace(" ", "\\ ")
+
+
+def unesc_spaces(s: str) -> str:
+    return s.replace("\\ ", " ")
+
+
+def q_dquote(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def msmtp_bin() -> str:
+    return shutil.which("msmtp") or "/usr/bin/msmtp"
+
+
+# ── registry ─────────────────────────────────────────────────────────────────
+
+def parse_registry_text(text: str) -> dict:
+    reg = dict(DEFAULTS)
+    extra = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2)
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            val = val[1:-1]
+        if key in DEFAULTS:
+            reg[key] = val
+        else:
+            extra[key] = val
+    reg["_extra"] = extra
+    return reg
+
+
+def normalize(reg: dict) -> dict:
+    if not reg.get("local_record"):
+        reg["local_record"] = reg.get("local_sent", "")
+    if not reg.get("imap_record"):
+        reg["imap_record"] = reg.get("imap_sent", "")
+    if not reg.get("notmuch_path") and reg.get("maildir"):
+        reg["notmuch_path"] = expand(reg["maildir"]).name
+    if not reg.get("mbsync_id"):
+        reg["mbsync_id"] = reg.get("_id", "")
+    return reg
+
+
+def serialize_registry(reg: dict) -> str:
+    lines = [
+        "# NeoMutt account registry — managed by mutt-account.",
+        "# Edit with `mutt-account edit <id>` (validated) or by hand, then run any",
+        "# mutt-account mutation (or `mutt-account migrate --force`) to regenerate.",
+        "# Generated files (accounts/<id>.muttrc etc.) are rewritten from this.",
+        "",
+    ]
+    for key in FIELD_ORDER:
+        lines.append(f"{key} = {reg.get(key, '')}")
+    for key in sorted(reg.get("_extra", {})):
+        lines.append(f"{key} = {reg['_extra'][key]}")
+    return "\n".join(lines) + "\n"
+
+
+def registry_mode(reg: dict) -> int:
+    return 0o600 if reg.get("pass_mode") == "plain" else 0o644
+
+
+def load_all() -> dict:
+    accounts = {}
+    if not REG_DIR.is_dir():
+        return accounts
+    for path in sorted(REG_DIR.glob("*.account")):
+        aid = path.stem
+        try:
+            reg = parse_registry_text(path.read_text())
+        except OSError as e:
+            die(f"cannot read {path}: {e}")
+        reg["_id"] = aid
+        normalize(reg)
+        reg["_path"] = path
+        accounts[aid] = reg
+    return accounts
+
+
+def validate_account(reg: dict, others: dict):
+    """others: {id: reg} excluding self. Raises ValueError with all problems."""
+    errs = []
+    aid = reg["_id"]
+    if not ID_RE.match(aid):
+        errs.append(f"id '{aid}' must match {ID_RE.pattern}")
+    if aid in others:
+        errs.append(f"account '{aid}' already exists")
+    mid = reg.get("mbsync_id") or aid
+    if not ID_RE.match(mid):
+        errs.append(f"mbsync_id '{mid}' must match {ID_RE.pattern}")
+    for oid, oreg in others.items():
+        if (oreg.get("mbsync_id") or oid) == mid or oid == mid:
+            errs.append(f"mbsync_id '{mid}' already used by account '{oid}'")
+    if not EMAIL_RE.match(reg.get("email", "")):
+        errs.append(f"email '{reg.get('email','')}' is not a valid address")
+    if not reg.get("realname"):
+        errs.append("realname is empty")
+    for f in ("local", "imap", "default", "smtp_verified"):
+        if reg.get(f) not in ("yes", "no"):
+            errs.append(f"{f} must be yes or no, got '{reg.get(f)}'")
+    if reg.get("local") == "no" and reg.get("imap") == "no":
+        errs.append("local and imap cannot both be no")
+    if '"' in reg.get("realname", "") or "\n" in reg.get("realname", ""):
+        errs.append("realname must not contain quotes/newlines")
+    if not reg.get("maildir"):
+        errs.append("maildir is empty")
+    elif re.search(r"\s", reg["maildir"]) and False:
+        pass  # maildirs with spaces are handled by quoting in generators
+    if reg.get("imap") == "yes" or reg.get("local") == "yes":
+        if not reg.get("imap_host") or re.search(r"[\s/]", reg["imap_host"]):
+            errs.append(f"imap_host '{reg.get('imap_host','')}' must be a bare hostname")
+        if not reg.get("imap_user"):
+            errs.append("imap_user is empty")
+        try:
+            port = int(reg.get("imap_port", ""))
+            if not (1 <= port <= 65535):
+                raise ValueError
+        except ValueError:
+            errs.append(f"imap_port '{reg.get('imap_port','')}' is not a valid port")
+        if reg.get("imap_ssl", "").upper() not in ("IMAPS", "STARTTLS", "NONE"):
+            errs.append("imap_ssl must be IMAPS, STARTTLS or None")
+        if reg.get("imap_search") not in ("standard", "gmail"):
+            errs.append("imap_search must be standard or gmail")
+        pd = reg.get("imap_pipeline_depth", "")
+        if pd and (not pd.isdigit() or int(pd) < 1):
+            errs.append("imap_pipeline_depth must be a positive integer or empty")
+    if not reg.get("smtp_host") or re.search(r"[\s/]", reg.get("smtp_host", "")):
+        errs.append(f"smtp_host '{reg.get('smtp_host','')}' must be a bare hostname")
+    try:
+        port = int(reg.get("smtp_port", ""))
+        if not (1 <= port <= 65535):
+            raise ValueError
+    except ValueError:
+        errs.append(f"smtp_port '{reg.get('smtp_port','')}' is not a valid port")
+    if not reg.get("smtp_user"):
+        errs.append("smtp_user is empty")
+    if reg.get("pass_mode") not in ("pass", "plain"):
+        errs.append("pass_mode must be pass or plain")
+    if reg.get("pass_mode") == "pass":
+        if not reg.get("pass_imap"):
+            errs.append("pass_imap is empty (pass_mode=pass)")
+        if not reg.get("pass_smtp"):
+            errs.append("pass_smtp is empty (pass_mode=pass)")
+        for k in ("pass_imap", "pass_smtp"):
+            if reg.get(k) and re.search(r"[\s'\"]", reg[k]):
+                errs.append(f"{k} '{reg[k]}' must not contain spaces/quotes")
+    else:
+        for k in ("imap_pass_plain", "smtp_pass_plain"):
+            v = reg.get(k, "")
+            if not v:
+                errs.append(f"{k} is empty (pass_mode=plain)")
+            if '"' in v or "\n" in v:
+                errs.append(f"{k} must not contain quotes/newlines")
+    if reg.get("sync_style") not in ("patterns", "channels"):
+        errs.append("sync_style must be patterns or channels")
+    for f in ("fkey_local", "fkey_imap"):
+        try:
+            n = int(reg.get(f, "0"))
+        except ValueError:
+            errs.append(f"{f} '{reg.get(f)}' is not an integer")
+            continue
+        if n != 0 and n not in FKEY_CANDIDATES:
+            errs.append(f"{f} = F{n} not allowed (0=none; F5 reserved; usable: "
+                        f"{', '.join('F'+str(c) for c in FKEY_CANDIDATES)})")
+    # cross-account checks
+    used = {}
+    for oid, oreg in others.items():
+        for f in ("fkey_local", "fkey_imap"):
+            n = int(oreg.get(f, "0") or 0)
+            if n:
+                used[n] = oid
+    for f in ("fkey_local", "fkey_imap"):
+        n = int(reg.get(f, "0") or 0)
+        if n and n in used:
+            errs.append(f"{f} = F{n} already used by account '{used[n]}'")
+    if reg.get("default") == "yes":
+        for oid, oreg in others.items():
+            if oreg.get("default") == "yes":
+                errs.append(f"default account already set ('{oid}'); unset it first")
+    if errs:
+        raise ValueError("; ".join(errs))
+
+
+def alloc_fkeys(accounts: dict, need_local: bool, need_imap: bool):
+    used = set()
+    for reg in accounts.values():
+        for f in ("fkey_local", "fkey_imap"):
+            n = int(reg.get(f, "0") or 0)
+            if n:
+                used.add(n)
+    free = [n for n in FKEY_CANDIDATES if n not in used]
+    need = int(need_local) + int(need_imap)
+    if len(free) < need:
+        die(f"no free F-keys left ({FKEY_CANDIDATES}); set fkey_local/fkey_imap manually")
+    it = iter(free)
+    return (next(it) if need_local else 0, next(it) if need_imap else 0)
+
+
+def sorted_accounts(accounts: dict):
+    def key(item):
+        _aid, reg = item
+        fl = int(reg.get("fkey_local", "0") or 0)
+        return (fl or 99, _aid)
+    return sorted(accounts.items(), key=key)
+
+
+# ── generation: account muttrc files ─────────────────────────────────────────
+
+def _extras(reg: dict):
+    return [x.strip() for x in reg.get("extra_folders", "").split(",") if x.strip()]
+
+
+def _shortcut_items(reg: dict, mode: str):
+    """Yield (key, folder, label) for enabled shortcuts in `mode` (local|imap)."""
+    keys = [k.strip() for k in reg[f"{mode}_shortcuts"].split(",") if k.strip()]
+    extras = _extras(reg)
+    extra_by_key = {}
+    for folder in extras:
+        if folder and folder[0].isalpha():
+            extra_by_key.setdefault("g" + folder[0].upper(), folder)
+    for k in STD_KEY_ORDER:
+        if k in keys:
+            lf, imf, label = STD_FOLDER_KEYS[k]
+            yield k, reg[imf if mode == "imap" else lf], ("Inbox" if k == "gi" else label)
+    for k in keys:
+        if k not in STD_FOLDER_KEYS and k in extra_by_key:
+            yield k, extra_by_key[k], extra_by_key[k]
+
+
+def gen_local(reg: dict) -> str:
+    aid = reg["_id"]
+    maildir_disp = display_path(reg["maildir"])
+    lines = []
+    lines.append(f"# ~/.config/mutt/accounts/{aid}.muttrc")
+    lines.append(f"# Account: {reg['email']}")
+    lines.append(f"# IMAP: {reg['imap_host']} (via mbsync -> {maildir_disp}/)")
+    lines.append("# Generated by mutt-account from accounts.d — edit the registry, not this file.")
+    lines.append("")
+    lines.append("# Identity")
+    lines.append(f'set realname   = "{q_dquote(reg["realname"])}"')
+    lines.append(f'set from       = "{q_dquote(reg["email"])}"')
+    lines.append("set use_from   = yes")
+    lines.append("")
+    lines.append("# Maildir paths")
+    lines.append("set mbox_type  = Maildir")
+    lines.append(f"set folder     = {maildir_disp}")
+    lines.append(f"set spoolfile  = +{esc_spaces(reg['local_inbox'])}")
+    lines.append(f"set mbox       = +{esc_spaces(reg['local_inbox'])}")
+    lines.append(f"set record     = +{esc_spaces(reg['local_record'])}")
+    lines.append(f"set postponed  = +{esc_spaces(reg['local_drafts'])}")
+    lines.append(f"set trash      = {maildir_disp}/{esc_spaces(reg['local_trash'])}")
+    lines.append("")
+    lines.append("# Sending: use msmtp")
+    lines.append(f'set sendmail       = "{msmtp_bin()} -a {aid}"')
+    lines.append("set sendmail_wait  = 0")
+    lines.append("")
+    lines.append("# Sidebar mailboxes (dynamic)")
+    lines.append("unmailboxes *")
+    lines.append(f"mailboxes `~/.config/mutt/scripts/list-mailboxes {maildir_disp}`")
+    lines.append("")
+    lines.append("# Account-specific hook")
+    lines.append(f'account-hook . "set sendmail=\\"{msmtp_bin()} -a {aid}\\""')
+    lines.append("")
+    lines.append("# Folder shortcuts")
+    for key, folder, label in _shortcut_items(reg, "local"):
+        lines.append(f'macro index,pager {key} "<change-folder>+{folder}<enter>" "Go to {label}"')
+    lines.append(f'macro index,pager A  "<enter-command>unset pipe_decode<enter><pipe-message>~/.config/mutt/scripts/archive-message {maildir_disp}<enter><enter-command>set pipe_decode<enter><delete-message>" "Archive to Archives/YYYY"')
+    lines.append("")
+    lines.append("# Restore notmuch search binding (overridden by IMAP account files)")
+    lines.append('macro index,pager \\Cf "<vfolder-from-query>" "Search mail with notmuch"')
+    lines.append("")
+    lines.append("# Restore s and l to their NeoMutt defaults")
+    lines.append("bind index,pager s save-message")
+    lines.append("bind index       l show-limit")
+    lines.append("")
+    lines.append("source ~/.config/mutt/virtual-mailboxes.muttrc")
+    return "\n".join(lines) + "\n"
+
+
+def gen_imap(reg: dict) -> str:
+    aid = reg["_id"]
+    scheme = "imaps" if reg["imap_ssl"].upper() == "IMAPS" else "imap"
+    host = reg["imap_host"]
+    maildir_disp = display_path(reg["maildir"])
+    lines = []
+    lines.append(f"# ~/.config/mutt/accounts/{aid}-imap.muttrc")
+    lines.append(f"# Account: {reg['email']}")
+    lines.append(f"# Direct IMAP: {host}")
+    lines.append(f"# Maildir fallback: {maildir_disp}/ (via mbsync)")
+    lines.append("# Generated by mutt-account from accounts.d — edit the registry, not this file.")
+    lines.append("")
+    lines.append("# Identity")
+    lines.append(f'set realname   = "{q_dquote(reg["realname"])}"')
+    lines.append(f'set from       = "{q_dquote(reg["email"])}"')
+    lines.append("set use_from   = yes")
+    lines.append("")
+    lines.append("# IMAP connection")
+    lines.append(f"set folder     = {scheme}://{host}/")
+    lines.append(f"set spoolfile  = +{esc_spaces(reg['imap_inbox'])}")
+    lines.append(f"set mbox       = +{esc_spaces(reg['imap_inbox'])}")
+    lines.append(f"set record     = +{esc_spaces(reg['imap_record'])}")
+    lines.append(f"set postponed  = +{esc_spaces(reg['imap_drafts'])}")
+    lines.append(f"set trash      = {scheme}://{host}/{esc_spaces(reg['imap_trash'])}")
+    lines.append("")
+    lines.append("# Sending: use msmtp (same as local)")
+    lines.append(f'set sendmail   = "{msmtp_bin()} -a {aid}"')
+    lines.append("set sendmail_wait = 0")
+    lines.append("")
+    lines.append("# IMAP credentials")
+    lines.append(f"set imap_user = {reg['imap_user']}")
+    if reg["pass_mode"] == "pass":
+        lines.append(f'set imap_pass = "`pass {reg["pass_imap"]} | head -1`"')
+    else:
+        lines.append(f'set imap_pass = "{q_dquote(reg["imap_pass_plain"])}"')
+    lines.append("")
+    lines.append("# IMAP tuning")
+    lines.append("set imap_keepalive        = 300")
+    lines.append("set imap_check_subscribed = yes")
+    lines.append("set mail_check            = 60")
+    lines.append("")
+    lines.append("# Sidebar mailboxes (IMAP)")
+    lines.append("unmailboxes *")
+    boxes = []
+    for _k, folder, _l in _shortcut_items(reg, "imap"):
+        tok = "=" + esc_spaces(folder)
+        if tok not in boxes:
+            boxes.append(tok)
+    lines.append("mailboxes " + " ".join(boxes))
+    lines.append("")
+    lines.append("# Folder shortcuts")
+    for key, folder, label in _shortcut_items(reg, "imap"):
+        lines.append(f'macro index,pager {key} "<change-folder>={folder}<enter>" "Go to {label}"')
+    lines.append("")
+    lines.append("# Search / limit macros")
+    lines.append("# Noop prefix keys so multi-key bindings don't shadow single-key defaults.")
+    lines.append("# 's' and 'l' are restored in the local account file.")
+    lines.append("bind index,pager s noop")
+    lines.append("bind index       l noop")
+    lines.append("")
+    if reg.get("imap_search") == "gmail":
+        lines.append("# \\Cf: Gmail X-GM-RAW cross-folder search via [Gmail]/All Mail")
+        lines.append('macro index,pager \\Cf "<change-folder>=[Gmail]/All Mail<enter><limit>=/ " \\')
+        lines.append('    "Gmail: search all mail (X-GM-RAW)"')
+    else:
+        lines.append("# \\Cf: server-side body search in current folder (IMAP BODY SEARCH via =b)")
+        lines.append('macro index,pager \\Cf "<limit>=b " \\')
+        lines.append('    "Body search in current folder (server-side)"')
+    lines.append("")
+    lines.append('macro index,pager su "<change-folder>=INBOX<enter><limit>~U<enter>" \\')
+    lines.append('    "INBOX: limit to unread"')
+    lines.append('macro index,pager sf "<change-folder>=INBOX<enter><limit>~F<enter>" \\')
+    lines.append('    "INBOX: limit to flagged"')
+    lines.append('macro index,pager st "<change-folder>=INBOX<enter><limit>~d <1d<enter>" \\')
+    lines.append('    "INBOX: limit to last 24 hours"')
+    lines.append('macro index,pager sw "<change-folder>=INBOX<enter><limit>~d <7d<enter>" \\')
+    lines.append('    "INBOX: limit to last 7 days"')
+    lines.append("")
+    lines.append('macro index lu "<limit>~U<enter>"   "Limit current folder: unread"')
+    lines.append('macro index lf "<limit>~F<enter>"   "Limit current folder: flagged"')
+    lines.append('macro index la "<limit>~A<enter>"   "Limit current folder: all (clear limit)"')
+    return "\n".join(lines) + "\n"
+
+
+# ── generation: mbsync / msmtp blocks ────────────────────────────────────────
+
+def _qpath(p: str) -> str:
+    return f'"{p}"' if re.search(r"[\s\[\]\"]", p) else p
+
+
+def _derived_channels(reg: dict):
+    slugmap = {"inbox": "inbox", "drafts": "drafts", "sent": "sent",
+               "junk": "junk", "trash": "trash", "archive": "refile"}
+    out = []
+    for key in ("inbox", "drafts", "sent", "junk", "trash", "archive"):
+        out.append((reg[f"imap_{key}"], reg[f"local_{key}"], slugmap[key]))
+    for folder in _extras(reg):
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", folder).strip("-") or "extra"
+        out.append((folder, folder, slug))
+    return out
+
+
+def _channels(reg: dict):
+    if reg.get("channel_map"):
+        out = []
+        for entry in reg["channel_map"].split(";"):
+            entry = entry.strip()
+            if not entry:
+                continue
+            far = near = slug = None
+            if "=" in entry:
+                far, rest = entry.split("=", 1)
+                if ":" in rest:
+                    near, slug = rest.split(":", 1)
+                else:
+                    near = rest
+            else:
+                far = near = entry
+            slug = slug or re.sub(r"[^A-Za-z0-9]+", "-", far).strip("-")
+            out.append((far.strip(), near.strip(), slug.strip()))
+        return out
+    return _derived_channels(reg)
+
+
+def gen_mbsync_block(reg: dict) -> str:
+    aid = reg["_id"]
+    mid = reg.get("mbsync_id") or aid
+    maildir = str(expand(reg["maildir"]))
+    lines = []
+    lines.append(f"# {aid}: {reg['email']}")
+    lines.append(f"IMAPAccount {mid}")
+    lines.append(f"Host {reg['imap_host']}")
+    lines.append(f"Port {reg['imap_port']}")
+    lines.append(f"User {reg['imap_user']}")
+    if reg["pass_mode"] == "pass":
+        lines.append(f"""PassCmd "pass show '{reg['pass_imap']}'\"""")
+    else:
+        lines.append(f'Pass "{q_dquote(reg["imap_pass_plain"])}"')
+    lines.append(f"TLSType {reg['imap_ssl'].upper()}")
+    lines.append("AuthMechs LOGIN")
+    if reg.get("imap_pipeline_depth"):
+        lines.append(f"PipelineDepth {reg['imap_pipeline_depth']}")
+    lines.append("")
+    lines.append(f"IMAPStore {mid}-remote")
+    lines.append(f"Account {mid}")
+    lines.append("")
+    lines.append(f"MaildirStore {mid}-local")
+    lines.append(f"Path {_qpath(maildir + '/')}")
+    lines.append(f"Inbox {_qpath(maildir + '/' + reg['local_inbox'])}")
+    lines.append("SubFolders Verbatim")
+    lines.append("")
+    if reg.get("sync_style") == "channels":
+        names = []
+        for far, near, slug in _channels(reg):
+            chan = f"{mid}-{slug}"
+            names.append(chan)
+            lines.append(f"Channel {chan}")
+            farq = f'"{far}"' if re.search(r"[\s\[\]\"]", far) else far
+            nearq = f'"{near}"' if re.search(r"[\s\[\]\"]", near) else near
+            lines.append(f"Far :{mid}-remote:{farq}")
+            lines.append(f"Near :{mid}-local:{nearq}")
+            lines.append("Create Both")
+            lines.append("Expunge Both")
+            lines.append("")
+        lines.append(f"Group {mid} " + " ".join(names))
+    else:
+        lines.append(f"Channel {mid}")
+        lines.append(f"Far :{mid}-remote:")
+        lines.append(f"Near :{mid}-local:")
+        lines.append("Patterns *")
+        lines.append("Create Both")
+        lines.append("Expunge Both")
+        lines.append("SyncState *")
+    return "\n".join(lines)
+
+
+def gen_msmtp_block(reg: dict) -> str:
+    aid = reg["_id"]
+    lines = []
+    lines.append(f"# {aid}: {reg['email']}")
+    lines.append(f"account        {aid}")
+    lines.append(f"host           {reg['smtp_host']}")
+    lines.append(f"port           {reg['smtp_port']}")
+    lines.append(f"from           {reg['email']}")
+    lines.append(f"user           {reg['smtp_user']}")
+    if reg["pass_mode"] == "pass":
+        lines.append(f"passwordeval   pass {reg['pass_smtp']}")
+    else:
+        lines.append(f"password       {reg['smtp_pass_plain']}")
+    starttls = "off" if str(reg["smtp_port"]) == "465" else "on"
+    lines.append(f"tls_starttls   {starttls}")
+    return "\n".join(lines)
+
+
+# ── generation: muttrc managed block / virtual mailboxes ─────────────────────
+
+def gen_muttrc_block(accounts: dict) -> str:
+    lines = [MARKER_START,
+             "# Generated by mutt-account from ~/.config/mutt/accounts.d/*.account —",
+             "# do not edit here; use `mutt-account add|edit|delete`."]
+    items = sorted_accounts(accounts)
+    if not items:
+        lines.append("# (no accounts yet — run: mutt-account add)")
+        lines.append(MARKER_END)
+        return "\n".join(lines)
+    for aid, reg in items:
+        fl = int(reg.get("fkey_local", "0") or 0)
+        fi = int(reg.get("fkey_imap", "0") or 0)
+        if fl:
+            lines.append(f"#   F{fl} = {aid} (local Maildir via mbsync)")
+        if fi:
+            lines.append(f"#   F{fi} = {aid} (direct IMAP)")
+    for aid, reg in items:
+        maildir_disp = display_path(reg["maildir"])
+        fl = int(reg.get("fkey_local", "0") or 0)
+        fi = int(reg.get("fkey_imap", "0") or 0)
+        if fl:
+            tgt = f"{maildir_disp}/{reg['local_inbox']}"
+            lines.append(f'macro index <F{fl}> "<enter-command>source ~/.config/mutt/accounts/{aid}.muttrc<enter><change-folder>{tgt}<enter>" "{aid} account (local)"')
+        if fi:
+            lines.append(f'macro index <F{fi}> "<enter-command>source ~/.config/mutt/accounts/{aid}-imap.muttrc<enter><change-folder>={reg["imap_inbox"]}<enter>" "{aid} account (IMAP)"')
+        if fl:
+            tgt = f"{maildir_disp}/{reg['local_inbox']}"
+            lines.append(f'macro pager <F{fl}> "<enter-command>source ~/.config/mutt/accounts/{aid}.muttrc<enter><change-folder>{tgt}<enter>" "{aid} account (local)"')
+        if fi:
+            lines.append(f'macro pager <F{fi}> "<enter-command>source ~/.config/mutt/accounts/{aid}-imap.muttrc<enter><change-folder>={reg["imap_inbox"]}<enter>" "{aid} account (IMAP)"')
+    lines.append("")
+    lines.append("# Pinned sidebar entries (always visible regardless of sidebar_new_mail_only)")
+    seen_hosts = set()
+    for aid, reg in items:
+        if reg.get("imap") == "yes" and reg["imap_host"] not in seen_hosts:
+            seen_hosts.add(reg["imap_host"])
+            scheme = "imaps" if reg["imap_ssl"].upper() == "IMAPS" else "imap"
+            lines.append(f"sidebar_pin {scheme}://{reg['imap_host']}/{reg['imap_inbox']}")
+    # default account
+    default_reg = None
+    for aid, reg in items:
+        if reg.get("default") == "yes":
+            default_reg = (aid, reg)
+            break
+    if default_reg is None:
+        default_reg = items[0]
+    aid, reg = default_reg
+    fname = f"{aid}.muttrc" if reg.get("local") == "yes" else f"{aid}-imap.muttrc"
+    lines.append("")
+    lines.append(f"# Load default account ({aid}) on startup")
+    lines.append(f"source ~/.config/mutt/accounts/{fname}")
+    lines.append(MARKER_END)
+    return "\n".join(lines)
+
+
+def gen_virtual_mailboxes(accounts: dict) -> str:
+    entries = [
+        ("───────────────────────────", "notmuch://?query=tag:SEPARATOR_NOOP"),
+        ("Unread", "notmuch://?query=tag:unread"),
+        ("Flagged", "notmuch://?query=tag:flagged"),
+        ("Today", "notmuch://?query=date:today"),
+        ("This week", "notmuch://?query=date:7d..today"),
+        ("Sent", "notmuch://?query=tag:sent"),
+    ]
+    for aid, reg in sorted_accounts(accounts):
+        entries.append((f"All {aid}", f"notmuch://?query=path:{reg.get('notmuch_path') or aid}/**"))
+
+    def cont(items, render):
+        out = []
+        for i, it in enumerate(items):
+            suffix = " \\" if i < len(items) - 1 else ""
+            out.append("    " + render(it) + suffix)
+        return out
+
+    lines = ["# ~/.config/mutt/virtual-mailboxes.muttrc",
+             "# Notmuch virtual mailboxes - sourced after each account config",
+             "# so they survive the account's `unmailboxes *` call.",
+             "# Generated by mutt-account from accounts.d/*.account — do not edit by hand.",
+             "",
+             "virtual-mailboxes \\"]
+    lines += cont(entries, lambda e: f'"{e[0]}" "{e[1]}"')
+    lines += ["", "mailboxes \\"]
+    lines += cont(entries[1:], lambda e: f'"{e[1]}"')
+    lines += ["",
+              "# Pin separator and virtual mailboxes so they are always visible",
+              "# even when sidebar_new_mail_only = yes"]
+    for _label, url in entries:
+        lines.append(f"sidebar_pin '{url}'")
+    return "\n".join(lines) + "\n"
+
+
+# ── managed-section surgery ──────────────────────────────────────────────────
+
+def _marked_span(text: str):
+    i = text.find(MARKER_START)
+    j = text.find(MARKER_END)
+    if i < 0 or j < 0 or j < i:
+        return None
+    start = text.rfind("\n", 0, i) + 1
+    end = text.find("\n", j)
+    end = len(text) if end < 0 else end + 1
+    return start, end
+
+
+def apply_section(text: str, block: str) -> str:
+    span = _marked_span(text)
+    block = block.rstrip() + "\n"
+    if span:
+        return text[:span[0]] + block + text[span[1]:]
+    if text.strip():
+        return text.rstrip() + "\n\n" + block
+    return block
+
+
+LEGACY_MACRO_RE = re.compile(r'^macro (index|pager) <F\d+> ".*source [^"]*accounts/')
+LEGACY_PIN_RE = re.compile(r"^sidebar_pin imaps?://")
+LEGACY_FCOMMENT_RE = re.compile(r"^\s*#\s*F\d+\s*=")
+LEGACY_SOURCE_RE = re.compile(r"^source ~/.config/mutt/accounts/([\w-]+)\.muttrc\s*$")
+
+
+def apply_muttrc_block(text: str, block: str) -> str:
+    span = _marked_span(text)
+    block = block.rstrip() + "\n"
+    if span:
+        return text[:span[0]] + block + text[span[1]:]
+    # legacy muttrc: strip account macros/pins/default-source, insert block
+    # where the first stripped macro was (or append at EOF).
+    lines = text.splitlines()
+    src_idx = [i for i, l in enumerate(lines) if LEGACY_SOURCE_RE.match(l.strip())]
+    drop_src = src_idx[-1] if src_idx else -1
+    kept = []
+    insert_at = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if LEGACY_MACRO_RE.match(s) or LEGACY_PIN_RE.match(s) or \
+                LEGACY_FCOMMENT_RE.match(line) or i == drop_src:
+            if insert_at is None and LEGACY_MACRO_RE.match(s):
+                insert_at = len(kept)
+            continue
+        kept.append(line)
+    block_lines = block.rstrip("\n").splitlines()
+    if insert_at is None:
+        kept += [""] + block_lines
+    else:
+        kept[insert_at:insert_at] = block_lines
+    return "\n".join(kept).rstrip() + "\n"
+
+
+def strip_legacy_mbsync(text: str, ids) -> str:
+    paras = re.split(r"\n[ \t]*\n", text)
+    kept = []
+    for para in paras:
+        drop = False
+        for line in para.splitlines():
+            m = re.match(r"\s*(IMAPAccount|IMAPStore|MaildirStore|Channel|Group)\s+(\S+)", line)
+            if m:
+                name = m.group(2)
+                for aid in ids:
+                    if name == aid or name.startswith(aid + "-"):
+                        drop = True
+        if not drop and para.strip():
+            kept.append(para)
+    return "\n\n".join(k.rstrip() for k in kept).strip() + "\n"
+
+
+def strip_legacy_msmtp(text: str, ids) -> str:
+    paras = re.split(r"\n[ \t]*\n", text)
+    kept = []
+    for para in paras:
+        drop = any(re.match(rf"\s*account\s+{re.escape(aid)}\s*$", line)
+                   for line in para.splitlines() for aid in ids)
+        if not drop and para.strip():
+            kept.append(para)
+    return "\n\n".join(k.rstrip() for k in kept).strip() + "\n"
+
+
+def marked_section(blocks) -> str:
+    lines = [MARKER_START,
+             "# Managed by mutt-account — regenerated from accounts.d/*.account;"]
+    lines.append("# edit accounts with `mutt-account`, not here.")
+    lines.append("")
+    body = "\n\n".join(b.rstrip() for b in blocks)
+    if body:
+        lines.append(body)
+    lines.append(MARKER_END)
+    return "\n".join(lines)
+
+
+# ── writer (backup + atomic + dry-run) ───────────────────────────────────────
+
+def _backup_rel(path: Path) -> Path:
+    try:
+        return path.expanduser().relative_to(Path.home())
+    except ValueError:
+        return Path("outside-home") / (path.parent.name + "-" + path.name)
+
+
+class Writer:
+    def __init__(self, dry_run: bool):
+        self.dry = dry_run
+        self.ops = {}  # path -> (kind, content, mode); last write wins
+
+    def write(self, path: Path, content: str, mode: int = 0o644):
+        self.ops[path] = ("write", content, mode)
+
+    def delete(self, path: Path):
+        self.ops[path] = ("delete", None, 0o644)
+
+    def commit(self):
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_dir = BACKUP_ROOT / ts
+        changed = 0
+        for path, (kind, content, mode) in self.ops.items():
+            exists = path.exists()
+            orig = path.read_text() if exists and kind == "write" else None
+            if kind == "write" and exists and orig == content:
+                continue
+            if kind == "delete" and not exists:
+                continue
+            changed += 1
+            if self.dry:
+                label = str(path)
+                if kind == "delete":
+                    print(f"--- a/{label}\n+++ /dev/null\n@@ would delete {path} @@")
+                else:
+                    diff = difflib.unified_diff(
+                        (orig or "").splitlines(keepends=True),
+                        content.splitlines(keepends=True),
+                        fromfile=f"a/{label}" if exists else "/dev/null",
+                        tofile=f"b/{label}")
+                    print(f"  would write {path}")
+                    sys.stdout.writelines(diff)
+                continue
+            if exists:
+                dest = backup_dir / _backup_rel(path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dest)
+            if kind == "delete":
+                path.unlink()
+                print(f"  deleted {path}")
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".mutt-account-")
+                try:
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(content)
+                    os.chmod(tmp, mode)
+                    os.replace(tmp, path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                print(f"  wrote   {path}")
+        if changed and not self.dry:
+            print(f"  backups: {backup_dir}")
+        return changed
+
+
+def create_maildirs(reg: dict, dry: bool):
+    base = expand(reg["maildir"])
+    folders = [reg["local_inbox"], reg["local_drafts"], reg["local_junk"],
+               reg["local_trash"], reg["local_archive"], reg["local_sent"]]
+    folders += [f for f in _extras(reg) if f not in folders]
+    for folder in dict.fromkeys(folders):
+        for sub in ("cur", "new", "tmp"):
+            p = base / folder / sub
+            if dry:
+                print(f"  would create {p}")
+            else:
+                p.mkdir(parents=True, exist_ok=True)
+
+
+def regenerate(writer: Writer, accounts: dict, removed_ids=(), strip_ids=()):
+    for aid, reg in accounts.items():
+        plain = reg.get("pass_mode") == "plain"
+        mode = 0o600 if plain else 0o644
+        local_f = ACCOUNTS_DIR / f"{aid}.muttrc"
+        imap_f = ACCOUNTS_DIR / f"{aid}-imap.muttrc"
+        if reg.get("local") == "yes":
+            writer.write(local_f, gen_local(reg), mode)
+        elif local_f.exists():
+            writer.delete(local_f)
+        if reg.get("imap") == "yes":
+            writer.write(imap_f, gen_imap(reg), mode)
+        elif imap_f.exists():
+            writer.delete(imap_f)
+    for aid in removed_ids:
+        writer.delete(ACCOUNTS_DIR / f"{aid}.muttrc")
+        writer.delete(ACCOUNTS_DIR / f"{aid}-imap.muttrc")
+
+    if not MUTTRC.exists():
+        die(f"{MUTTRC} not found — run install.sh first")
+    writer.write(MUTTRC, apply_muttrc_block(MUTTRC.read_text(),
+                                             gen_muttrc_block(accounts)))
+    writer.write(VBOX, gen_virtual_mailboxes(accounts))
+
+    local_accts = [r for r in accounts.values() if r.get("local") == "yes"]
+    if MBSYNCRC.exists() or local_accts:
+        text = MBSYNCRC.read_text() if MBSYNCRC.exists() else \
+            "# ~/.mbsyncrc — managed account sections by mutt-account\n"
+        if strip_ids:
+            text = strip_legacy_mbsync(text, strip_ids)
+        blocks = [gen_mbsync_block(r) for r in local_accts]
+        mode = 0o600 if any(r.get("pass_mode") == "plain" for r in local_accts) else 0o644
+        writer.write(MBSYNCRC, apply_section(text, marked_section(blocks)), mode)
+
+    if MSMTPRC.exists() or accounts:
+        text = MSMTPRC.read_text() if MSMTPRC.exists() else \
+            "defaults\nauth on\ntls on\ntls_trust_file /etc/ssl/certs/ca-certificates.crt\n"
+        if strip_ids:
+            body = strip_legacy_msmtp(text, strip_ids)
+            text = body + "\n" if body else "defaults\nauth on\ntls on\ntls_trust_file /etc/ssl/certs/ca-certificates.crt\n"
+        blocks = [gen_msmtp_block(r) for r in accounts.values()]
+        writer.write(MSMTPRC, apply_section(text, marked_section(blocks)), 0o600)
+
+
+# ── prompting ────────────────────────────────────────────────────────────────
+
+def prompt(label, default=None, required=True):
+    while True:
+        suffix = f" [{default}]" if default else ""
+        try:
+            ans = input(f"  {label}{suffix}: ")
+        except EOFError:
+            die("unexpected EOF while prompting (use flags for non-interactive mode)")
+        ans = ans.strip() or (default or "")
+        if ans or not required:
+            return ans
+        print("  (required)")
+
+
+def prompt_yn(label, default=True):
+    suffix = "[Y/n]" if default else "[y/N]"
+    try:
+        ans = input(f"  {label} {suffix}: ")
+    except EOFError:
+        die("unexpected EOF while prompting")
+    ans = ans.strip().lower()
+    if not ans:
+        return default
+    return ans.startswith("y")
+
+
+def confirm(msg, args):
+    if args.dry or args.yes:
+        return True
+    if not sys.stdin.isatty():
+        die("refusing to proceed without --yes in non-interactive mode")
+    return prompt_yn(msg, default=False)
+
+
+def run_pass_insert(key: str, dry: bool):
+    if dry:
+        print(f"  would run: pass insert -f {key}")
+        return
+    print(f"  storing password in pass: {key}")
+    rc = subprocess.run(["pass", "insert", "-f", key]).returncode
+    if rc != 0:
+        die(f"pass insert failed for '{key}' (is `pass` initialized? run `pass init <keyid>`)")
+
+
+def open_editor(path: Path):
+    editor = os.environ.get("EDITOR", "nvim")
+    rc = subprocess.run(shlex.split(editor) + [str(path)]).returncode
+    if rc != 0:
+        die(f"editor '{editor}' exited with {rc}")
+
+
+def lock():
+    MUTT_DIR.mkdir(parents=True, exist_ok=True)
+    fh = open(MUTT_DIR / ".mutt-account.lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("another mutt-account is already running (lock held)")
+    return fh
+
+
+def guess_smtp_host(email: str, imap_host: str) -> str:
+    if "gmail" in imap_host:
+        return "smtp.gmail.com"
+    domain = email.split("@")[-1] if "@" in email else ""
+    return f"smtp.{domain}" if domain else ""
+
+
+def gmail_preset(reg: dict):
+    reg["imap_search"] = "gmail"
+    reg["sync_style"] = "channels"
+    reg["imap_drafts"] = "[Gmail]/Drafts"
+    reg["imap_junk"] = "[Gmail]/Spam"
+    reg["imap_trash"] = "[Gmail]/Trash"
+    reg["imap_sent"] = "[Gmail]/Sent Mail"
+    reg["imap_record"] = "[Gmail]/Sent Mail"
+    reg["imap_archive"] = "[Gmail]/All Mail"
+    reg["local_sent"] = "Sent Mail"
+
+
+# ── commands ─────────────────────────────────────────────────────────────────
+
+def cmd_list(args):
+    accounts = load_all()
+    if not accounts:
+        print("No accounts registered. Run `mutt-account add` or `mutt-account migrate`.")
+    for aid, reg in sorted_accounts(accounts):
+        fl = int(reg.get("fkey_local", "0") or 0)
+        fi = int(reg.get("fkey_imap", "0") or 0)
+        fkeys = f"F{fl} local" + (f", F{fi} IMAP" if fi else "") if fl else (
+            f"F{fi} IMAP" if fi else "-")
+        modes = "/".join(m for m, on in (("local", reg["local"] == "yes"),
+                                         ("imap", reg["imap"] == "yes")) if on)
+        dflt = " (default)" if reg.get("default") == "yes" else ""
+        print(f"{aid}{dflt}\n"
+              f"    {reg['realname']} <{reg['email']}>\n"
+              f"    maildir {reg['maildir']}  [{modes}]  keys: {fkeys}\n"
+              f"    imap {reg['imap_host']}:{reg['imap_port']} smtp {reg['smtp_host']}:{reg['smtp_port']}")
+    if ACCOUNTS_DIR.is_dir():
+        for path in sorted(ACCOUNTS_DIR.glob("*.muttrc")):
+            stem = path.stem
+            aid = stem.removesuffix("-imap")
+            if aid not in accounts:
+                print(f"  ! unmanaged account file {path.name} (run `mutt-account migrate`)")
+
+
+def cmd_show(args):
+    accounts = load_all()
+    reg = accounts.get(args.id) or die(f"no such account '{args.id}' (see `mutt-account list`)")
+    for key in FIELD_ORDER:
+        val = reg.get(key, "")
+        if key in ("imap_pass_plain", "smtp_pass_plain") and val:
+            val = "********"
+        print(f"{key} = {val}")
+    for k in sorted(reg.get("_extra", {})):
+        print(f"{k} = {reg['_extra'][k]}")
+
+
+def cmd_add(args):
+    interactive = args.interactive or sys.stdin.isatty()
+    accounts = load_all()
+
+    def field(flag_val, label, default="", required=True):
+        if flag_val:
+            return flag_val
+        if interactive:
+            return prompt(label, default or None, required)
+        if default:
+            return default
+        die(f"missing required value --{label.lower().replace(' ', '-')}: "
+            f"pass it as a flag or run with --interactive in a terminal")
+
+    email = field(args.email, "Email address")
+    aid = args.id or (email.split("@")[0].lower() if "@" in email else "")
+    if interactive and not args.id:
+        aid = prompt("Short account name (file names, mbsync, msmtp)", aid or None)
+    aid = re.sub(r"[^a-z0-9_-]", "-", aid.lower()).strip("-")
+    if not aid:
+        die("could not derive an account id from the email address; pass --id")
+    if aid in accounts:
+        die(f"account '{aid}' already exists (edit it with `mutt-account edit {aid}`)")
+
+    reg = dict(DEFAULTS)
+    reg["_id"] = aid
+    reg["email"] = email
+    reg["realname"] = field(args.realname, "Full name")
+    domain = email.split("@")[-1] if "@" in email else ""
+    reg["imap_host"] = field(args.imap_host, "IMAP hostname")
+    reg["imap_user"] = args.imap_user or (prompt("IMAP username", email) if interactive else email)
+    reg["imap_port"] = args.imap_port or "993"
+    reg["imap_ssl"] = (args.imap_ssl or "IMAPS").upper()
+    reg["smtp_host"] = args.smtp_host or guess_smtp_host(email, reg["imap_host"])
+    if interactive and not args.smtp_host:
+        reg["smtp_host"] = prompt("SMTP hostname", reg["smtp_host"])
+    reg["smtp_user"] = args.smtp_user or reg["imap_user"]
+    reg["smtp_port"] = args.smtp_port or ("465" if args.smtp_port == "465" else "587")
+    reg["maildir"] = args.maildir or (prompt("Local Maildir path", f"~/Mail/{aid}")
+                                       if interactive else f"~/Mail/{aid}")
+    reg["local"] = "no" if args.no_local else "yes"
+    reg["imap"] = "no" if args.no_imap else "yes"
+    if args.sync_style:
+        reg["sync_style"] = args.sync_style
+    if args.imap_search:
+        reg["imap_search"] = args.imap_search
+    if "gmail" in reg["imap_host"] and not args.sync_style and not args.imap_search:
+        gmail_preset(reg)
+        print("  detected Gmail/Google Workspace host — using [Gmail]/… folders, "
+              "per-folder mbsync channels, X-GM-RAW search")
+    if args.default_acct:
+        reg["default"] = "yes"
+
+    reg["pass_mode"] = args.pass_mode or "pass"
+    if reg["imap_ssl"] == "NONE":
+        reg["imap_ssl"] = "None"
+    if reg["pass_mode"] == "pass":
+        reg["pass_imap"] = args.pass_imap or f"email/imap.{reg['imap_host']}/{reg['imap_user']}"
+        if args.pass_smtp:
+            reg["pass_smtp"] = args.pass_smtp
+        else:
+            same = True
+            if interactive and not args.no_same_pass:
+                same = prompt_yn("Use the same pass entry for SMTP as IMAP?", True)
+            reg["pass_smtp"] = reg["pass_imap"] if same else \
+                f"email/smtp.{reg['smtp_host']}/{reg['smtp_user']}"
+    else:
+        if interactive:
+            reg["imap_pass_plain"] = getpass.getpass("  IMAP password (plaintext mode): ")
+            reg["smtp_pass_plain"] = getpass.getpass("  SMTP password (plaintext mode): ")
+        else:
+            reg["imap_pass_plain"] = args.imap_pass or die("--imap-pass required with --pass-mode plain")
+            reg["smtp_pass_plain"] = args.smtp_pass or reg["imap_pass_plain"]
+
+    fl = fi = 0
+    if args.fkey_local is not None or args.fkey_imap is not None:
+        fl = args.fkey_local or 0
+        fi = args.fkey_imap or 0
+    elif reg["local"] == "yes" or reg["imap"] == "yes":
+        fl, fi = alloc_fkeys(accounts, reg["local"] == "yes", reg["imap"] == "yes")
+    reg["fkey_local"], reg["fkey_imap"] = str(fl), str(fi)
+    normalize(reg)
+
+    if args.editor:
+        REG_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=REG_DIR, suffix=".account",
+                                         prefix=".review-", delete=False) as fh:
+            review = Path(fh.name)
+            fh.write(serialize_registry(reg))
+        try:
+            open_editor(review)
+            reg = normalize(parse_registry_text(review.read_text()))
+            reg["_id"] = aid
+        finally:
+            review.unlink(missing_ok=True)
+        normalize(reg)
+
+    try:
+        validate_account(reg, accounts)
+    except ValueError as e:
+        die(str(e))
+
+    print(f"\n── Summary ──\n"
+          f"  account   {aid}  {reg['realname']} <{reg['email']}>\n"
+          f"  IMAP      {reg['imap_ssl']}://{reg['imap_host']}:{reg['imap_port']} (user {reg['imap_user']})\n"
+          f"  SMTP      {reg['smtp_host']}:{reg['smtp_port']} (user {reg['smtp_user']})\n"
+          f"  Maildir   {reg['maildir']}  keys F{reg['fkey_local']}/F{reg['fkey_imap']}")
+    if args.pass_mode == "plain" or reg["pass_mode"] == "plain":
+        print("  WARNING: plaintext passwords will be stored in config files (mode 0600)")
+    if not confirm("Proceed?", args):
+        print("Aborted.")
+        return
+
+    if reg["pass_mode"] == "pass":
+        store = args.store_pass or (interactive and not args.no_store_pass
+                                     and prompt_yn("Store password(s) in pass now?", True))
+        if store:
+            run_pass_insert(reg["pass_imap"], args.dry)
+            if reg["pass_smtp"] != reg["pass_imap"]:
+                run_pass_insert(reg["pass_smtp"], args.dry)
+
+    if reg["local"] == "yes":
+        create_maildirs(reg, args.dry)
+    accounts[aid] = reg
+    writer = Writer(args.dry)
+    if not args.dry:
+        REG_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(REG_DIR, 0o700)
+    writer.write(REG_DIR / f"{aid}.account", serialize_registry(reg), registry_mode(reg))
+    regenerate(writer, accounts)
+    writer.commit()
+    mid = reg.get("mbsync_id") or aid
+    print(f"\nNext steps:\n"
+          f"  1. mbsync {mid}        (initial sync, if local mode)\n"
+          f"  2. notmuch new         (index new mail)\n"
+          f"  3. mutt-account doctor (validate everything)")
+
+
+def cmd_edit(args):
+    accounts = load_all()
+    reg = accounts.get(args.id) or die(f"no such account '{args.id}'")
+    with tempfile.NamedTemporaryFile("w", suffix=".account", prefix=f"{args.id}-",
+                                     delete=False) as fh:
+        tmp = Path(fh.name)
+        fh.write(serialize_registry(reg))
+    try:
+        open_editor(tmp)
+        new = parse_registry_text(tmp.read_text())
+    finally:
+        tmp.unlink(missing_ok=True)
+    new["_id"] = args.id
+    normalize(new)
+    others = {k: v for k, v in accounts.items() if k != args.id}
+    try:
+        validate_account(new, others)
+    except ValueError as e:
+        die(f"edited registry invalid, original untouched: {e}")
+    if serialize_registry(new) == serialize_registry(reg):
+        print("No changes.")
+        return
+    accounts[args.id] = new
+    writer = Writer(args.dry)
+    writer.write(REG_DIR / f"{args.id}.account", serialize_registry(new), registry_mode(new))
+    regenerate(writer, accounts)
+    if new["maildir"] != reg["maildir"]:
+        print(f"  note: maildir changed {reg['maildir']} -> {new['maildir']} "
+              f"(old maildir left in place; move it yourself if needed)")
+    if new["local"] == "yes":
+        create_maildirs(new, args.dry)
+    writer.commit()
+    print(f"Account '{args.id}' updated.")
+
+
+def cmd_delete(args):
+    accounts = load_all()
+    reg = accounts.get(args.id) or die(f"no such account '{args.id}'")
+    print(f"Delete account '{args.id}' <{reg['email']}>?\n"
+          f"  removes: {REG_DIR / (args.id + '.account')}, generated muttrc files,\n"
+          f"           mbsync/msmtp blocks, F-key macros\n"
+          f"  keeps:   maildir {reg['maildir']} (use --purge-mail to remove),\n"
+          f"           pass entries (use --purge-pass to remove)")
+    if not confirm("Proceed?", args):
+        print("Aborted.")
+        return
+    remaining = {k: v for k, v in accounts.items() if k != args.id}
+    writer = Writer(args.dry)
+    writer.delete(REG_DIR / f"{args.id}.account")
+    regenerate(writer, remaining, removed_ids=[args.id])
+    writer.commit()
+    if args.dry:
+        if args.purge_mail:
+            print(f"  would delete maildir {expand(reg['maildir'])}")
+        if args.purge_pass:
+            print(f"  would remove pass entries: {reg['pass_imap']}, {reg['pass_smtp']}")
+        return
+    if args.purge_mail:
+        target = expand(reg["maildir"])
+        home_mail = Path.home() / "Mail"
+        if target.resolve().parent != home_mail.resolve() and home_mail not in target.resolve().parents:
+            die(f"refusing --purge-mail: {target} is not under ~/Mail")
+        if target.exists():
+            shutil.rmtree(target)
+            print(f"  purged maildir {target}")
+    if args.purge_pass and reg["pass_mode"] == "pass":
+        for key in dict.fromkeys([reg["pass_imap"], reg["pass_smtp"]]):
+            rc = subprocess.run(["pass", "rm", "-f", key],
+                                capture_output=True, text=True).returncode
+            print(f"  pass rm {key}: {'ok' if rc == 0 else 'failed'}")
+    print(f"Account '{args.id}' deleted.")
+
+
+def cmd_passwd(args):
+    accounts = load_all()
+    reg = accounts.get(args.id) or die(f"no such account '{args.id}'")
+    if reg["pass_mode"] != "pass":
+        die("account uses plaintext passwords; change them with `mutt-account edit`")
+    targets = []
+    if args.imap or args.smtp:
+        if args.imap:
+            targets.append(reg["pass_imap"])
+        if args.smtp:
+            targets.append(reg["pass_smtp"])
+    else:
+        targets = [reg["pass_imap"], reg["pass_smtp"]]
+    for key in dict.fromkeys(targets):
+        run_pass_insert(key, args.dry)
+
+
+def cmd_regenerate(args):
+    accounts = load_all()
+    if not accounts:
+        print("No registries found — nothing to regenerate "
+              "(run `mutt-account add` or `mutt-account migrate`).")
+        return
+    writer = Writer(args.dry)
+    regenerate(writer, accounts)
+    writer.commit()
+    print(f"Regenerated config for {len(accounts)} account(s): "
+          f"{', '.join(sorted(accounts))}.")
+
+
+# ── migrate ──────────────────────────────────────────────────────────────────
+
+def _parse_set_lines(text: str) -> dict:
+    out = {}
+    for m in re.finditer(r"^\s*set\s+(\w+)\s*=\s*(.+?)\s*$", text, re.M):
+        val = m.group(2).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'`":
+            val = val[1:-1]
+        out[m.group(1)] = val
+    return out
+
+
+def _pass_key_from(text: str):
+    m = re.search(r"pass(?:\s+show)?\s+'([^']+)'", text) or \
+        re.search(r"pass\s+([^\s|`\"']+)", text)
+    return m.group(1) if m else None
+
+
+def _mbsync_parse(text: str) -> dict:
+    """id -> dict(host,port,user,ssl,pass_key,channels[(far,near,slug)],patterns)"""
+    result = {}
+    if not text:
+        return result
+    for para in re.split(r"\n[ \t]*\n", text):
+        lines = [l.strip() for l in para.splitlines() if l.strip()]
+        acct = next((m.group(1) for l in lines
+                     for m in [re.match(r"IMAPAccount\s+(\S+)", l)] if m), None)
+        if acct:
+            d = {"channels": [], "patterns": False}
+            for l in lines:
+                for key, name in (("Host", "host"), ("Port", "port"), ("User", "user")):
+                    m = re.match(rf"{key}\s+(\S+)", l)
+                    if m:
+                        d[name] = m.group(1)
+                m = re.match(r"PipelineDepth\s+(\S+)", l)
+                if m:
+                    d["pipeline_depth"] = m.group(1)
+                m = re.match(r"TLSType\s+(\S+)", l)
+                if m:
+                    d["ssl"] = m.group(1)
+                m = re.match(r"SSLType\s+(\S+)", l)
+                if m:
+                    d["ssl"] = m.group(1)
+                if l.startswith("PassCmd"):
+                    d["pass_key"] = _pass_key_from(l)
+                m = re.match(r'Pass\s+"([^"]*)"', l)
+                if m and "pass_key" not in d:
+                    d["pass_plain"] = m.group(1)
+            result.setdefault(acct, {}).update(d)
+            continue
+        m = re.match(r"MaildirStore\s+(\S+)", lines[0]) if lines else None
+        if m:
+            store = m.group(1)
+            owner = store[:-6] if store.endswith("-local") else store
+            for l in lines:
+                mm = re.match(r"Account\s+(\S+)", l)
+                if mm:
+                    owner = mm.group(1)
+                mm = re.match(r"Path\s+(.+)$", l)
+                if mm:
+                    result.setdefault(owner, {"channels": []})["maildir_path"] = \
+                        mm.group(1).strip().strip('"')
+            continue
+        m = re.match(r"Channel\s+(\S+)", lines[0]) if lines else None
+        if m:
+            chan = m.group(1)
+            far = near = None
+            for l in lines:
+                mm = re.match(r"Far\s+:\S+:(.*)$", l)
+                if mm:
+                    far = mm.group(1).strip().strip('"')
+                mm = re.match(r"Near\s+:\S+:(.*)$", l)
+                if mm:
+                    near = mm.group(1).strip().strip('"')
+            # attribute channel to account by prefix <id> or <id>-<slug>
+            for aid in list(result) + [chan]:
+                if chan == aid or chan.startswith(aid + "-"):
+                    if chan == aid:
+                        # single Patterns-style channel named like the account
+                        result.setdefault(aid, {"channels": []})["patterns"] = True
+                    elif far and near:
+                        slug = chan[len(aid) + 1:]
+                        result.setdefault(aid, {"channels": []})["channels"].append(
+                            (far, near, slug))
+                    break
+    return result
+
+
+def _msmtp_parse(text: str) -> dict:
+    result = {}
+    if not text:
+        return result
+    for para in re.split(r"\n[ \t]*\n", text):
+        lines = [l.strip() for l in para.splitlines() if l.strip()]
+        acct = next((m.group(1) for l in lines
+                     for m in [re.match(r"account\s+(\S+)", l)] if m), None)
+        if not acct:
+            continue
+        d = {}
+        for l in lines:
+            for key, name in (("host", "host"), ("port", "port"), ("from", "email"),
+                              ("user", "user")):
+                m = re.match(rf"{key}\s+(\S+)", l)
+                if m:
+                    d[name] = m.group(1)
+            m = re.match(r"passwordeval\s+pass\s+(\S+)", l)
+            if m:
+                d["pass_key"] = m.group(1)
+            m = re.match(r"password\s+(\S+.*)$", l)
+            if m:
+                d["pass_plain"] = m.group(1)
+        result[acct] = d
+    return result
+
+
+def _folder_shortcuts(text: str, prefix: str):
+    """macro index,pager KEY "<change-folder><prefix>FOLDER<enter>" -> {key: folder}"""
+    out = {}
+    for m in re.finditer(r'macro\s+index(?:,pager)?\s+(\S+)\s+"<change-folder>'
+                         + re.escape(prefix) + r'([^"<]+)<enter>"', text):
+        out[m.group(1)] = unesc_spaces(m.group(2).strip())
+    return out
+
+
+def cmd_migrate(args):
+    accounts = load_all()
+    local_files = {}
+    imap_files = {}
+    if ACCOUNTS_DIR.is_dir():
+        for path in ACCOUNTS_DIR.glob("*.muttrc"):
+            if path.name.endswith("-imap.muttrc"):
+                imap_files[path.stem.removesuffix("-imap")] = path
+            else:
+                local_files[path.stem] = path
+    mbsync_info = _mbsync_parse(MBSYNCRC.read_text()) if MBSYNCRC.exists() else {}
+    msmtp_info = _msmtp_parse(MSMTPRC.read_text()) if MSMTPRC.exists() else {}
+
+    # F-keys + default from muttrc
+    fkeys = {}
+    default_id = None
+    if MUTTRC.exists():
+        mtext = MUTTRC.read_text()
+        for m in re.finditer(r'macro\s+(?:index|pager)\s+<F(\d+)>\s+"<enter-command>source '
+                             r'[^"]*accounts/([\w-]+?)(-imap)?\.muttrc', mtext):
+            fkeys.setdefault(m.group(2), {})["imap" if m.group(3) else "local"] = m.group(1)
+        for m in re.finditer(r"^source ~/.config/mutt/accounts/([\w-]+?)(-imap)?\.muttrc\s*$",
+                             mtext, re.M):
+            default_id = m.group(1)
+
+    # Match mbsync accounts to mutt accounts. Names usually agree, but not
+    # always (e.g. mutt id "office" vs IMAPAccount "office-mail");
+    # match by MaildirStore Path == the mutt account's maildir so the
+    # existing mbsync sync state is preserved via the mbsync_id field.
+    claimed_mb = {}
+    for aid in sorted(set(local_files) | set(imap_files)):
+        md = None
+        if aid in local_files:
+            md = _parse_set_lines(local_files[aid].read_text()).get("folder")
+        for mb_id, info in mbsync_info.items():
+            if mb_id in claimed_mb.values():
+                continue
+            if mb_id == aid or (md and info.get("maildir_path")
+                                and expand(info["maildir_path"]) == expand(md.strip('"'))):
+                claimed_mb[aid] = mb_id
+                break
+    order = [(aid, claimed_mb.get(aid)) for aid in sorted(set(local_files) | set(imap_files))]
+    for mb_id in sorted(mbsync_info):
+        if mb_id not in claimed_mb.values():
+            order.append((mb_id, mb_id))
+    for ms_id in sorted(msmtp_info):
+        if ms_id not in [a for a, _ in order] and ms_id not in claimed_mb.values():
+            order.append((ms_id, None))
+    if not order:
+        print("Nothing to migrate: no account files, mbsync or msmtp accounts found.")
+        return
+    warnings = []
+    migrated = []
+    for aid, mb_key in order:
+        if aid in accounts and not args.force:
+            print(f"  skip {aid}: registry already exists")
+            continue
+        reg = dict(DEFAULTS)
+        reg["_id"] = aid
+        if mb_key:
+            reg["mbsync_id"] = mb_key
+        parsed = set()
+        if aid in local_files:
+            s = _parse_set_lines(local_files[aid].read_text())
+            reg["realname"] = s.get("realname", "").strip('"')
+            reg["email"] = s.get("from", "").strip('"')
+            if "folder" in s:
+                reg["maildir"] = s["folder"].strip('"')
+                parsed.add("maildir")
+            def loc_folder(key, field):
+                if key in s:
+                    v = unesc_spaces(s[key].strip('"'))
+                    if v.startswith("+"):
+                        reg[field] = v[1:]
+                    elif reg.get("maildir"):
+                        base = display_path(reg["maildir"])
+                        reg[field] = v[len(base) + 1:] if v.startswith(base + "/") else v.rsplit("/", 1)[-1]
+                    parsed.add(field)
+            loc_folder("spoolfile", "local_inbox")
+            if "record" in s and s["record"].startswith("+"):
+                reg["local_record"] = unesc_spaces(s["record"][1:])
+                parsed.add("local_record")
+            loc_folder("postponed", "local_drafts")
+            loc_folder("trash", "local_trash")
+            sc = _folder_shortcuts(local_files[aid].read_text(), "+")
+            keys = []
+            extras = []
+            for k, folder in sc.items():
+                if k in STD_FOLDER_KEYS:
+                    reg[STD_FOLDER_KEYS[k][0]] = folder
+                    keys.append(k)
+                    parsed.add(STD_FOLDER_KEYS[k][0])
+                elif k.startswith("g"):
+                    extras.append(folder)
+                    keys.append(k)
+            if keys:
+                reg["local_shortcuts"] = ",".join(keys)
+            if extras:
+                reg["extra_folders"] = ",".join(dict.fromkeys(extras))
+        if aid in imap_files:
+            text = imap_files[aid].read_text()
+            s = _parse_set_lines(text)
+            reg.setdefault("realname", "")
+            if not reg.get("realname"):
+                reg["realname"] = s.get("realname", "").strip('"')
+            if not reg.get("email"):
+                reg["email"] = s.get("from", "").strip('"')
+            folder = s.get("folder", "")
+            m = re.match(r"(imaps?)://([^/]+)/?", folder)
+            if m:
+                reg["imap_host"] = m.group(2)
+                reg["imap_ssl"] = "IMAPS" if m.group(1) == "imaps" else "STARTTLS"
+                parsed.add("imap_host")
+            if "imap_user" in s:
+                reg["imap_user"] = s["imap_user"].strip('"')
+                parsed.add("imap_user")
+            raw_pass = s.get("imap_pass", "")
+            key = _pass_key_from(raw_pass)
+            if key:
+                reg["pass_mode"] = "pass"
+                reg["pass_imap"] = key
+                parsed.add("pass_imap")
+            elif raw_pass and "pass" not in raw_pass:
+                reg["pass_mode"] = "plain"
+                reg["imap_pass_plain"] = raw_pass.strip('"')
+                parsed.add("imap_pass_plain")
+            def im_folder(key_name, field):
+                if key_name in s:
+                    v = unesc_spaces(s[key_name].strip('"'))
+                    if v.startswith("+"):
+                        reg[field] = v[1:]
+                    elif "://" in v:
+                        reg[field] = v.split("/", 3)[-1] if "/" in v[8:] else v
+                    parsed.add(field)
+            im_folder("spoolfile", "imap_inbox")
+            if "record" in s and s["record"].startswith("+"):
+                reg["imap_record"] = unesc_spaces(s["record"][1:])
+                parsed.add("imap_record")
+            im_folder("postponed", "imap_drafts")
+            im_folder("trash", "imap_trash")
+            sc = _folder_shortcuts(text, "=")
+            keys = []
+            extras = []
+            for k, folder in sc.items():
+                if k in STD_FOLDER_KEYS:
+                    reg[STD_FOLDER_KEYS[k][1]] = folder
+                    keys.append(k)
+                    parsed.add(STD_FOLDER_KEYS[k][1])
+                elif k.startswith("g"):
+                    extras.append(folder)
+                    keys.append(k)
+            if keys:
+                reg["imap_shortcuts"] = ",".join(keys)
+            if extras and not reg.get("extra_folders"):
+                reg["extra_folders"] = ",".join(dict.fromkeys(extras))
+            if "X-GM-RAW" in text or "<limit>=/" in text:
+                reg["imap_search"] = "gmail"
+        mb = mbsync_info.get(mb_key or aid, {})
+        if mb.get("host") and "imap_host" not in parsed:
+            reg["imap_host"] = mb["host"]
+        if mb.get("port") and aid not in imap_files:
+            reg["imap_port"] = mb["port"]
+        if mb.get("user") and "imap_user" not in parsed:
+            reg["imap_user"] = mb["user"]
+        if mb.get("ssl") and aid not in imap_files:
+            reg["imap_ssl"] = mb["ssl"].upper()
+        if mb.get("pipeline_depth"):
+            reg["imap_pipeline_depth"] = mb["pipeline_depth"]
+        if mb.get("pass_key") and "pass_imap" not in parsed and reg["pass_mode"] == "pass":
+            reg["pass_imap"] = mb["pass_key"]
+        if mb.get("pass_plain") and reg["pass_mode"] == "plain" and not reg.get("imap_pass_plain"):
+            reg["imap_pass_plain"] = mb["pass_plain"]
+        if mb.get("channels"):
+            chans = mb["channels"]
+            if len(chans) > 1 or (chans and chans[0][2]):
+                reg["sync_style"] = "channels"
+                reg["channel_map"] = ";".join(
+                    f"{far}={near}:{slug}" if slug else f"{far}={near}"
+                    for far, near, slug in chans)
+        if not reg.get("imap_user"):
+            reg["imap_user"] = reg.get("email", "")
+        if not reg.get("pass_imap") and reg["pass_mode"] == "pass":
+            reg["pass_imap"] = f"email/imap.{reg['imap_host']}/{reg['imap_user']}"
+        # SMTP
+        ms = msmtp_info.get(aid) or (msmtp_info.get(mb_key) if mb_key else None)
+        if ms:
+            reg["smtp_host"] = ms.get("host", "")
+            reg["smtp_port"] = ms.get("port", "587")
+            reg["smtp_user"] = ms.get("user", "")
+            reg["smtp_verified"] = "yes"
+            if ms.get("pass_key"):
+                reg["pass_smtp"] = ms["pass_key"]
+            elif ms.get("pass_plain"):
+                if reg["pass_mode"] == "pass":
+                    reg["pass_smtp"] = f"email/smtp.{reg['smtp_host']}/{reg['smtp_user']}"
+                    warnings.append(f"{aid}: msmtprc had a plaintext SMTP password; "
+                                    "migrated as pass_mode=pass — store it: "
+                                    f"`mutt-account passwd {aid} --smtp`")
+                else:
+                    reg["smtp_pass_plain"] = ms["pass_plain"]
+        if not reg.get("smtp_host"):
+            # legacy hint: accounts/account.personal smtp_url
+            hint = None
+            legacy = ACCOUNTS_DIR / "account.personal"
+            if legacy.exists():
+                lt = legacy.read_text()
+                from_m = re.search(r"set\s+from\s*=\s*\"?([^\s\"]+)", lt)
+                url_m = re.search(r"smtp_url\s*=\s*\"?(smtps?)://([^@/:]+)@([^:/\"]+)(?::(\d+))?", lt)
+                if from_m and url_m and from_m.group(1) == reg.get("email"):
+                    hint_user = url_m.group(2)
+                    if hint_user.startswith("$"):  # e.g. smtps://$smtp_user@host:465
+                        var = hint_user[1:]
+                        vm = re.search(rf"set\s+{re.escape(var)}\s*=\s*\"?([^\s\"]+)", lt)
+                        if vm:
+                            hint_user = vm.group(1)
+                    hint = (url_m.group(3), url_m.group(4) or ("465" if url_m.group(1) == "smtps" else "587"),
+                            hint_user)
+            if hint:
+                reg["smtp_host"], reg["smtp_port"], reg["smtp_user"] = hint
+                warnings.append(f"{aid}: SMTP taken from legacy accounts/account.personal — verify it")
+            else:
+                reg["smtp_host"] = guess_smtp_host(reg.get("email", ""), reg.get("imap_host", ""))
+                reg["smtp_user"] = reg.get("imap_user", "")
+                warnings.append(f"{aid}: no msmtprc entry found; SMTP guessed as "
+                                f"{reg['smtp_host']}:{reg['smtp_port']} — verify/edit")
+            reg["smtp_verified"] = "no"
+        if not reg.get("pass_smtp"):
+            reg["pass_smtp"] = reg["pass_imap"] if reg["pass_mode"] == "pass" else ""
+        if "gmail" in reg.get("imap_host", "") and "imap_drafts" not in parsed \
+                and "imap_sent" not in parsed and aid not in imap_files:
+            gmail_preset(reg)
+        if not reg.get("maildir"):
+            reg["maildir"] = f"~/Mail/{aid}"
+        if aid in fkeys:
+            reg["fkey_local"] = fkeys[aid].get("local", "0")
+            reg["fkey_imap"] = fkeys[aid].get("imap", "0")
+        reg["local"] = "yes" if aid in local_files or mb else ("yes" if aid in imap_files else "yes")
+        reg["imap"] = "yes" if aid in imap_files or mb else reg["local"]
+        if default_id == aid:
+            reg["default"] = "yes"
+        normalize(reg)
+        try:
+            validate_account(reg, {k: v for k, v in accounts.items() if k != aid})
+        except ValueError as e:
+            die(f"migrate: account '{aid}' parsed but invalid: {e} "
+                f"(fix {ACCOUNTS_DIR}/{aid}.muttrc or create the registry by hand)")
+        accounts[aid] = reg
+        migrated.append(aid)
+        print(f"  migrated {aid}: {reg.get('email')} maildir={reg['maildir']} "
+              f"F{reg['fkey_local']}/F{reg['fkey_imap']} sync={reg['sync_style']}")
+    if not migrated:
+        return
+    if not confirm("Write registries and regenerate config? (backups are taken first)", args):
+        print("Aborted.")
+        return
+    writer = Writer(args.dry)
+    if not args.dry:
+        REG_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(REG_DIR, 0o700)
+    for aid in migrated:
+        reg = accounts[aid]
+        writer.write(REG_DIR / f"{aid}.account", serialize_registry(reg), registry_mode(reg))
+        if reg["local"] == "yes":
+            create_maildirs(reg, args.dry)
+    strip_ids = sorted(set(migrated) |
+                       {accounts[a].get("mbsync_id", a) for a in migrated})
+    regenerate(writer, accounts, strip_ids=strip_ids)
+    writer.commit()
+    for w in warnings:
+        print(f"  ! {w}")
+    print("Migration done. Review the diff/backups, then run: mutt-account doctor")
+
+
+# ── doctor ───────────────────────────────────────────────────────────────────
+
+def cmd_doctor(args):
+    errors, warns = [], []
+    def err(m): errors.append(m)
+    def warn(m): warns.append(m)
+
+    for label, cmdname, pkg in (("NeoMutt", "neomutt", "neomutt"),
+                                ("mbsync", "mbsync", "isync"),
+                                ("msmtp", "msmtp", "msmtp"),
+                                ("notmuch", "notmuch", "notmuch"),
+                                ("pass", "pass", "pass")):
+        if not shutil.which(cmdname):
+            err(f"{label} not found (package: {pkg}) — run install.sh")
+    for label, cmdname in (("nvim", "nvim"), ("elinks", "elinks"),
+                           ("urlscan", "urlscan"), ("chafa", "chafa"),
+                           ("notify-send", "notify-send")):
+        if not shutil.which(cmdname):
+            warn(f"optional tool {label} not found (used by muttrc macros/mailcap)")
+
+    if not MUTTRC.exists():
+        err(f"{MUTTRC} missing — run install.sh")
+    else:
+        text = MUTTRC.read_text()
+        if _marked_span(text) is None:
+            warn("muttrc has no omamutt managed block (legacy layout) — run `mutt-account migrate`")
+        for name in ("colors.muttrc", "mailcap"):
+            if not (MUTT_DIR / name).exists():
+                warn(f"{MUTT_DIR / name} missing")
+        for name in ("list-mailboxes", "archive-message", "view-html"):
+            p = MUTT_DIR / "scripts" / name
+            if not p.exists():
+                warn(f"helper script {p} missing")
+            elif not os.access(p, os.X_OK):
+                warn(f"helper script {p} is not executable")
+
+    accounts = {}
+    try:
+        accounts = load_all()
+        seen = {}
+        for aid, reg in accounts.items():
+            try:
+                validate_account(reg, {k: v for k, v in accounts.items() if k != aid})
+            except ValueError as e:
+                err(f"account '{aid}': {e}")
+            if reg.get("smtp_verified") == "no":
+                warn(f"account '{aid}': SMTP host/port unverified (guessed during migration) — edit the registry")
+            if reg.get("pass_mode") == "pass" and shutil.which("pass"):
+                for key in dict.fromkeys([reg.get("pass_imap", ""), reg.get("pass_smtp", "")]):
+                    if key and subprocess.run(["pass", "show", key],
+                                              capture_output=True).returncode != 0:
+                        warn(f"account '{aid}': pass entry '{key}' missing")
+            if reg.get("local") == "yes" and not expand(reg["maildir"]).is_dir():
+                warn(f"account '{aid}': maildir {reg['maildir']} does not exist yet")
+            # drift checks
+            for fname, gen in ((f"{aid}.muttrc", gen_local), (f"{aid}-imap.muttrc", gen_imap)):
+                enabled = (reg["local"] == "yes") if gen is gen_local else (reg["imap"] == "yes")
+                path = ACCOUNTS_DIR / fname
+                if enabled and not path.exists():
+                    warn(f"account '{aid}': {path} missing (run `mutt-account edit {aid}`)")
+                elif enabled and path.read_text() != gen(reg):
+                    warn(f"account '{aid}': {fname} differs from registry (stale — regenerate with `mutt-account edit {aid}`)")
+    except SystemExit:
+        raise
+    except Exception as e:  # load_all dies itself; keep doctor total
+        err(f"loading registries: {e}")
+
+    if (MUTT_DIR / "virtual-mailboxes.muttrc").exists() and accounts:
+        want = gen_virtual_mailboxes(accounts)
+        if (MUTT_DIR / "virtual-mailboxes.muttrc").read_text() != want:
+            warn("virtual-mailboxes.muttrc differs from registries (stale)")
+    if not MSMTPRC.exists():
+        warn("~/.msmtprc missing — sending mail will fail (run install.sh)")
+    elif oct(MSMTPRC.stat().st_mode & 0o077) != "0o0":
+        warn("~/.msmtprc should be mode 0600")
+
+    if shutil.which("neomutt") and MUTTRC.exists():
+        env = dict(os.environ, TERM="dumb")
+        try:
+            p = subprocess.run(["neomutt", "-n", "-F", str(MUTTRC), "-D"],
+                               capture_output=True, text=True, timeout=20, env=env)
+            if p.returncode != 0:
+                err(f"neomutt config parse failed: {(p.stderr or p.stdout).strip()[:400]}")
+        except subprocess.TimeoutExpired:
+            err("neomutt config parse timed out")
+
+    for w in warns:
+        print(f"  warning: {w}")
+    for e in errors:
+        print(f"  error:   {e}")
+    print(f"doctor: {len(errors)} error(s), {len(warns)} warning(s), {len(accounts)} account(s)")
+    sys.exit(1 if errors else 0)
+
+
+# ── main ─────────────────────────────────────────────────────────────────────
+
+def build_parser():
+    # Global flags accepted both before and after the subcommand.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS,
+                        help="print diffs, change nothing")
+    common.add_argument("--yes", action="store_true", default=argparse.SUPPRESS,
+                        help="never prompt for confirmation")
+    p = argparse.ArgumentParser(
+        prog="mutt-account", parents=[common],
+        description="Add/edit/delete/list NeoMutt accounts (generates mutt, mbsync, msmtp config).")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", parents=[common], help="list registered accounts")
+    sp = sub.add_parser("show", parents=[common],
+                        help="show one account registry (secrets redacted)")
+    sp.add_argument("id")
+
+    sp = sub.add_parser("add", parents=[common], help="add a new account")
+    sp.add_argument("--interactive", action="store_true")
+    sp.add_argument("--editor", action="store_true", help="review the registry in $EDITOR before writing")
+    sp.add_argument("--id")
+    sp.add_argument("--realname")
+    sp.add_argument("--email")
+    sp.add_argument("--imap-host")
+    sp.add_argument("--imap-user")
+    sp.add_argument("--imap-port")
+    sp.add_argument("--imap-ssl", help="IMAPS (default), STARTTLS or None")
+    sp.add_argument("--smtp-host")
+    sp.add_argument("--smtp-user")
+    sp.add_argument("--smtp-port")
+    sp.add_argument("--maildir")
+    sp.add_argument("--sync-style", choices=["patterns", "channels"])
+    sp.add_argument("--imap-search", choices=["standard", "gmail"])
+    sp.add_argument("--pass-mode", choices=["pass", "plain"])
+    sp.add_argument("--pass-imap")
+    sp.add_argument("--pass-smtp")
+    sp.add_argument("--imap-pass", help="plaintext IMAP password (pass-mode plain)")
+    sp.add_argument("--smtp-pass", help="plaintext SMTP password (pass-mode plain)")
+    sp.add_argument("--no-same-pass", action="store_true", help="don't reuse IMAP pass entry for SMTP")
+    sp.add_argument("--store-pass", action="store_true", help="run `pass insert` for new passwords")
+    sp.add_argument("--no-store-pass", action="store_true")
+    sp.add_argument("--no-local", action="store_true")
+    sp.add_argument("--no-imap", action="store_true")
+    sp.add_argument("--default-acct", "--default", action="store_true", dest="default_acct")
+    sp.add_argument("--fkey-local", type=int)
+    sp.add_argument("--fkey-imap", type=int)
+
+    sp = sub.add_parser("edit", parents=[common],
+                        help="edit an account registry in $EDITOR and regenerate")
+    sp.add_argument("id")
+
+    sp = sub.add_parser("delete", parents=[common],
+                        help="delete an account (maildir/pass kept by default)")
+    sp.add_argument("id")
+    sp.add_argument("--purge-mail", action="store_true", help="also delete the local Maildir")
+    sp.add_argument("--purge-pass", action="store_true", help="also `pass rm` its entries")
+
+    sp = sub.add_parser("passwd", parents=[common],
+                        help="set/change account password(s) in pass")
+    sp.add_argument("id")
+    sp.add_argument("--imap", action="store_true")
+    sp.add_argument("--smtp", action="store_true")
+
+    sub.add_parser("regenerate", parents=[common],
+                   help="re-render all generated files from the registries")
+
+    sp = sub.add_parser("migrate", parents=[common],
+                        help="adopt existing hand-written config into registries")
+    sp.add_argument("--force", action="store_true", help="overwrite existing registries")
+
+    sub.add_parser("doctor", parents=[common],
+                   help="validate dependencies, config parse, drift, pass entries")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    args.dry = getattr(args, "dry_run", False)
+    args.yes = getattr(args, "yes", False)
+    cmd = args.cmd
+    if cmd in ("add", "edit", "delete", "migrate", "regenerate"):
+        lock()
+    {"list": cmd_list, "show": cmd_show, "add": cmd_add, "edit": cmd_edit,
+     "delete": cmd_delete, "passwd": cmd_passwd, "regenerate": cmd_regenerate,
+     "migrate": cmd_migrate, "doctor": cmd_doctor}[cmd](args)
+
+
+if __name__ == "__main__":
+    main()

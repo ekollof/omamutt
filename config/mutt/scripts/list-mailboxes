@@ -1,0 +1,52 @@
+#!/bin/sh
+# Usage: list-mailboxes <maildir-base>
+# Outputs a space-separated list of NeoMutt mailbox tokens for all valid
+# Maildir subdirectories under the given base path, recursively.
+# Folders with spaces in their name are emitted as full quoted paths.
+# Folders without spaces are emitted as +relative/path (relative to base).
+
+base="$1"
+
+if [ -z "$base" ]; then
+    echo "Usage: list-mailboxes <maildir-base>" >&2
+    exit 1
+fi
+
+# Expand ~ manually in case it was passed literally
+base=$(eval echo "$base")
+
+emit() {
+    local dir="$1"
+    local rel="$2"
+
+    for subdir in "$dir"/*/; do
+        [ -d "$subdir" ] || continue
+        [ -d "${subdir}cur" ] || continue
+
+        name="${subdir%/}"
+        name="${name##*/}"
+
+        # Skip glob artifacts created by mbsync pattern expansion
+        case "$name" in
+            \**) continue ;;
+        esac
+
+        relpath="${rel:+$rel/}$name"
+
+        case "$relpath" in
+            *\ *)
+                # Path contains spaces: emit full absolute path, quoted
+                printf '"%s" ' "$base/$relpath"
+                ;;
+            *)
+                printf '+%s ' "$relpath"
+                ;;
+        esac
+
+        # Recurse into subdirectory
+        emit "$subdir" "$relpath"
+    done
+}
+
+emit "$base" ""
+echo

@@ -1,0 +1,81 @@
+# ~/.config/mutt/colors.muttrc — static, Omarchy-friendly colors for NeoMutt.
+#
+# Uses terminal-palette color NAMES (plus `default`) instead of hex or
+# xterm indices, so this works on any TERM (xterm-256color, tmux, ssh)
+# with no truecolor requirement and no per-theme regeneration.
+#
+# Why names? Omarchy themes the terminal palette itself
+# (kitty/foot/ghostty/alacritty configs map palette 0-15 from the same
+# colors.toml: 0=background, 1=red, 2=green, 3=yellow, 4=blue, 5=magenta,
+# 6=cyan, 7=foreground, 8=muted, 15=bright_foreground). NeoMutt names map
+# to those same slots (black=0 … white=7, brightblack=8 … brightwhite=15),
+# so mutt follows stock themes AND Dynamic Wallpapers automatically —
+# even in an already-running mutt, with zero re-sourcing.
+#
+# `default` as background keeps terminal transparency/blur.
+# Highlight bars use inverse video (black on white = terminal bg on
+# terminal fg), which is readable on every dark and light theme.
+
+# Clear pattern-based color lists before re-applying so re-sourcing this
+# file replaces old entries instead of appending to them (NeoMutt
+# evaluates list colors front-to-back; old entries would otherwise
+# shadow the new ones).
+uncolor body *
+uncolor header *
+uncolor index *
+uncolor index_author *
+uncolor index_flags *
+uncolor index_label *
+uncolor index_number *
+uncolor index_subject *
+uncolor index_tags *
+
+# Simple colors (overwrite directly)
+color normal            default         default
+color indicator         black           white
+color markers           red             default
+color error             red             default
+color tilde             brightblack     default
+color attachment        blue            default
+color search            cyan            default
+color status            black           white
+color tree              blue            default
+color quoted            green           default
+color quoted1           green           default
+color quoted2           cyan            default
+color quoted3           brightblack     default
+color quoted4           yellow          default
+color signature         brightblack     default
+color underline         default         default
+color message           cyan            default
+color bold              red             default
+color prompt            brightwhite     default
+color sidebar_highlight black           white
+color sidebar_flagged   yellow          default
+color sidebar_new       green           default
+color sidebar_divider   brightblack     default
+color sidebar_ordinary  default         default
+
+# Pattern-based colors (need uncolor before re-sourcing)
+# NOTE: NeoMutt evaluates pattern colors front-to-back, first match wins.
+# Specific patterns must come first; catch-alls ("~A", ".") go LAST,
+# otherwise they shadow every rule below them.
+color body              underline blue    default "(https?|ftp)://[^[:space:]\"<>]+"
+color body              underline blue    default "www\\.[-a-z0-9.]+\\.[a-z]{2,}[^[:space:]\"<>]*"
+color header            brightwhite       default "^(From|Subject):"
+color header            default           default "."
+color index             green           default "~N"
+color index             yellow          default "~F"
+color index             brightwhite     default "~v~(!~N)"
+color index             green           default "~v~(~N)"
+color index             cyan            default "~p!~F"
+color index             yellow          default "~N~p"
+color index             brightwhite     default "~T"
+color index             brightblack     default "~D"
+color index             default         default "~A"
+color index_author      default         default ".*"
+color index_flags       yellow          default ".*"
+color index_label       blue            default ".*"
+color index_number      brightblack     default ".*"
+color index_subject     default         default ".*"
+color index_tags        green           default ".*"

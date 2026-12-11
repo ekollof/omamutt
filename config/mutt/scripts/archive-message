@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""
+archive-message - Archive a message into Archives/<year>/ based on its Date header.
+
+NeoMutt usage:
+    pipe-message to this script - it reads the raw message from stdin,
+    writes it into Archives/<year>/cur/ as a new Maildir file, then
+    removes the original via notmuch (if found) or leaves deletion to
+    NeoMutt's <delete-message> which follows in the macro.
+
+Usage: archive-message <maildir-base>
+  e.g. archive-message ~/Mail/personal
+"""
+
+import email
+import email.utils
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def die(msg):
+    print(f"archive-message: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def ensure_maildir(path: Path):
+    """Create a Maildir folder structure if it doesn't exist."""
+    for sub in ("cur", "new", "tmp"):
+        (path / sub).mkdir(parents=True, exist_ok=True)
+
+
+def unique_maildir_name() -> str:
+    """Generate a unique Maildir filename."""
+    t = time.time()
+    secs = int(t)
+    usecs = int((t - secs) * 1_000_000)
+    pid = os.getpid()
+    host = socket.gethostname().replace("/", "_").replace(":", "_")
+    return f"{secs}.M{usecs}P{pid}.{host}:2,S"
+
+
+def remove_original(message_id: str) -> None:
+    """Try to remove the original file via notmuch, silently ignore failures."""
+    result = subprocess.run(
+        ["notmuch", "search", "--output=files", f"id:{message_id}"],
+        capture_output=True, text=True
+    )
+    for line in result.stdout.strip().splitlines():
+        p = Path(line)
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def main():
+    if len(sys.argv) < 2:
+        die(f"Usage: {sys.argv[0]} <maildir-base>")
+
+    base = Path(sys.argv[1]).expanduser()
+    if not base.is_dir():
+        die(f"Maildir base not found: {base}")
+
+    # Read raw message from stdin
+    raw = sys.stdin.buffer.read()
+    if not raw:
+        die("No message received on stdin")
+
+    msg = email.message_from_bytes(raw)
+
+    # Extract year from Date header
+    date_str = msg.get("Date", "")
+    if not date_str:
+        die("Message has no Date header")
+
+    try:
+        parsed_date = email.utils.parsedate_to_datetime(date_str)
+        year = parsed_date.year
+    except Exception:
+        die(f"Could not parse date: {date_str!r}")
+
+    # Ensure Archives/<year>/cur exists
+    target_dir = base / "Archives" / str(year)
+    ensure_maildir(target_dir)
+
+    # Write the raw message into Archives/<year>/cur/
+    dest = target_dir / "cur" / unique_maildir_name()
+    dest.write_bytes(raw)
+
+    # Remove the original file if we can find it via notmuch
+    message_id = msg.get("Message-ID", "").strip().strip("<>")
+    if message_id:
+        remove_original(message_id)
+
+    # Reindex notmuch
+    subprocess.run(["notmuch", "new", "--quiet"], check=False)
+
+    print(f"Archived to {target_dir.relative_to(base.parent)}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

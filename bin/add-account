@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# add-account — backwards-compatible entry point (the old interactive-only
+# script name). All account management now lives in mutt-account:
+#   add-account [flags]   ==  mutt-account add [flags]
+#   mutt-account --help   ==  full subcommand list (add/edit/delete/list/…)
+set -euo pipefail
+exec "$(dirname "${BASH_SOURCE[0]}")/mutt-account" add "$@"

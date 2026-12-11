@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""
+Delete the literal '*' and '**' folders left by mbsync pattern expansion
+on an IMAP account. Password is fetched from pass.
+
+Usage: remove-imap-artifacts <imap-host> <imap-user> [pass-entry]
+  pass-entry defaults to email/imap.<host>/<user> (the entry mbsync uses).
+"""
+
+import imaplib
+import subprocess
+import sys
+
+TO_DELETE = ["*", "**"]
+
+def get_password(entry):
+    result = subprocess.run(["pass", entry], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"ERROR: could not retrieve password from pass: {result.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    return result.stdout.splitlines()[0]
+
+def main():
+    if len(sys.argv) < 3:
+        print(__doc__.strip(), file=sys.stderr)
+        sys.exit(2)
+    host, user = sys.argv[1], sys.argv[2]
+    pass_entry = sys.argv[3] if len(sys.argv) > 3 else f"email/imap.{host}/{user}"
+
+    password = get_password(pass_entry)
+
+    print(f"Connecting to {host}...")
+    with imaplib.IMAP4_SSL(host) as imap:
+        imap.login(user, password)
+        print("Logged in.")
+
+        # List all folders so we can see what's there
+        status, folders = imap.list()
+        existing = []
+        for f in folders:
+            # Decode and extract the folder name after the last delimiter
+            decoded = f.decode() if isinstance(f, bytes) else f
+            # Format: (\Flags) "delimiter" "name"
+            name = decoded.split('"')[-2] if '"' in decoded else decoded.split()[-1]
+            existing.append(name)
+
+        print(f"Remote folders found: {len(existing)}")
+
+        for folder in TO_DELETE:
+            if folder in existing:
+                print(f"Deleting folder: {folder!r}")
+                status, response = imap.delete(folder)
+                if status == "OK":
+                    print(f"  -> Deleted OK")
+                else:
+                    print(f"  -> FAILED: {response}")
+            else:
+                print(f"Folder {folder!r} not found on server (already gone or never existed)")
+
+        imap.logout()
+    print("Done.")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""HTML mail helpers for neomutt (kitty-graphics terminal).
+
+Usage:
+    view-html [--browser] [message-file]     # no file = read stdin
+
+Default mode (used by the V macro under <shell-escape>, curses suspended):
+  - Renders the first text/html part with elinks (same renderer as the
+    mailcap auto_view path, so pager and V view agree).
+  - Prints each referenced cid: image below the text via chafa
+    (kitty protocol). Graphics bytes go straight to the terminal instead
+    of through the pager.
+  - Remote http(s) images are NEVER fetched; they are listed as blocked.
+
+--browser mode (used by the gB macro via <pipe-message>):
+  - Extracts the first text/html part to /tmp and opens it with xdg-open
+    for full-fidelity rendering (complex newsletters, CSS layout).
+"""
+
+import email
+import email.policy
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+CID_RE = re.compile(r'cid:([^"\'\s>]+)', re.IGNORECASE)
+SRC_RE = re.compile(r'<img[^>]+src=["\']?([^"\'\s>]+)', re.IGNORECASE)
+CHAFA_WIDTH = 76
+CHAFA_HEIGHT = 40
+
+
+def load_message(path):
+    if path is None:
+        data = sys.stdin.buffer.read()
+        return email.message_from_bytes(data, policy=email.policy.default)
+    with open(path, "rb") as f:
+        return email.message_from_binary_file(f, policy=email.policy.default)
+
+
+def find_html_and_images(msg):
+    html_part, images = None, {}
+    if msg.is_multipart():
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            if ctype == "text/html" and html_part is None:
+                html_part = part
+            elif ctype.startswith("image/"):
+                cid = (part.get("Content-ID") or "").strip().strip("<>")
+                if cid:
+                    images[cid.lower()] = part
+    elif msg.get_content_type() == "text/html":
+        html_part = msg
+    return html_part, images
+
+
+def dump_html(html):
+    out = subprocess.run(
+        ["elinks", "-dump", "-dump-width", "80",
+         "-force-html", "-no-numbering", "/dev/stdin"],
+        input=html, capture_output=True, text=True,
+    )
+    return out.stdout
+
+
+def open_browser(html):
+    with tempfile.NamedTemporaryFile(suffix=".html", prefix="neomutt-",
+                                     delete=False, mode="w") as tmp:
+        tmp.write(html)
+        tmppath = tmp.name
+    subprocess.Popen(["xdg-open", tmppath],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"Opened in browser: {tmppath}")
+
+
+def main():
+    args = sys.argv[1:]
+    browser = "--browser" in args
+    args = [a for a in args if a != "--browser"]
+    path = args[0] if args else None
+
+    msg = load_message(path)
+    html_part, images = find_html_and_images(msg)
+    if html_part is None:
+        print("No HTML part found in this message.", file=sys.stderr)
+        return 1
+    html = html_part.get_content()
+
+    if browser:
+        open_browser(html)
+        return 0
+
+    text = dump_html(html)
+    print(text.rstrip(), flush=True)
+    print(flush=True)
+
+    seen, ordered, remote = set(), [], []
+    for m in SRC_RE.finditer(html):
+        src = m.group(1)
+        if src.lower().startswith("cid:"):
+            cid = src[4:].lower()
+            if cid not in seen:
+                seen.add(cid)
+                ordered.append(cid)
+        elif src.lower().startswith(("http://", "https://")):
+            if src not in seen:
+                seen.add(src)
+                remote.append(src)
+
+    for cid in ordered:
+        part = images.get(cid)
+        name = part.get_filename() if part is not None else cid
+        if part is None:
+            print(f"[inline image missing: {cid}]")
+            continue
+        data = part.get_content()
+        suffix = os.path.splitext(name)[1] or ".img"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(data)
+            tmppath = tmp.name
+        try:
+            print(f"[image: {name}]", flush=True)
+            subprocess.run(
+                ["chafa", "--format", "kitty",
+                 f"--size={CHAFA_WIDTH}x{CHAFA_HEIGHT}", tmppath],
+                check=False,
+            )
+        finally:
+            os.unlink(tmppath)
+
+    for url in remote:
+        print(f"[remote image not loaded: {url}]")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

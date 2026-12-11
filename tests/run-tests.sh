@@ -1,0 +1,485 @@
+#!/usr/bin/env bash
+# Sandbox tests for install.sh + mutt-account. Uses a fake $HOME and a stub
+# `pass` on PATH; never touches the real config, network, or packages.
+# Exits non-zero on the first failed assertion (keeping the sandbox for debug).
+
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BASE="$(mktemp -d /tmp/opencode/omamutt-test.XXXXXX)"
+PASS_LOG="$BASE/pass.log"
+export PASS_LOG
+FAILURES=0
+
+say() { printf '\n== %s\n' "$*"; }
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    FAILURES=$((FAILURES + 1))
+    echo "sandbox kept at: $BASE"
+    exit 1
+}
+ok() { printf '  ok: %s\n' "$*"; }
+
+assert_contains() { # <file> <pattern> <label>
+    grep -q -- "$2" "$1" 2>/dev/null && ok "$3" || fail "$3 (pattern '$2' not in $1)"
+}
+assert_not_contains() {
+    grep -q -- "$2" "$1" 2>/dev/null && fail "$3 (pattern '$2' unexpectedly in $1)" || ok "$3"
+}
+assert_exists() { [ -e "$1" ] && ok "$2" || fail "$2 (missing: $1)"; }
+assert_not_exists() { [ ! -e "$1" ] && ok "$2" || fail "$2 (unexpected: $1)"; }
+assert_rc() { # <expected> <actual> <label>
+    [ "$1" = "$2" ] && ok "$3" || fail "$3 (rc=$2, want $1)"
+}
+
+# stub `pass`: logs every call, always succeeds, prints nothing for show
+mkdir -p "$BASE/stubbin"
+cat > "$BASE/stubbin/pass" <<'EOF'
+#!/usr/bin/env bash
+echo "pass $*" >> "$PASS_LOG"
+exit 0
+EOF
+chmod +x "$BASE/stubbin/pass"
+
+setup_home() { # <dir>
+    export HOME="$1"
+    export XDG_CONFIG_HOME="$HOME/.config"
+    mkdir -p "$HOME"
+    export PATH="$BASE/stubbin:$PATH"
+}
+
+MA() { "$HOME/.config/mutt/scripts/mutt-account" "$@"; }
+
+# ══ A. fresh install + add/edit/delete ═══════════════════════════════════════
+
+say "A: sandbox home"
+setup_home "$BASE/homeA"
+MUTT="$HOME/.config/mutt"
+
+say "A1: syntax"
+bash -n "$REPO/install.sh" && bash -n "$REPO/bin/add-account" && ok "bash -n" \
+    || fail "bash syntax"
+python3 -m py_compile "$REPO/bin/mutt-account" && ok "py_compile" || fail "py_compile"
+
+say "A2: install --dry-run writes nothing"
+"$REPO/install.sh" --dry-run --no-packages --yes >/dev/null 2>&1 \
+    || fail "dry-run install exited non-zero"
+assert_not_exists "$MUTT/muttrc" "dry-run: no muttrc"
+assert_not_exists "$HOME/.msmtprc" "dry-run: no msmtprc"
+
+say "A3: install (idempotent, keeps existing files)"
+"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install failed"
+assert_exists "$MUTT/muttrc" "muttrc deployed"
+assert_exists "$MUTT/scripts/mutt-account" "mutt-account deployed"
+assert_exists "$MUTT/scripts/add-account" "add-account wrapper deployed"
+[ -x "$MUTT/scripts/mutt-account" ] && ok "mutt-account executable" || fail "mutt-account not executable"
+[ "$(stat -c %a "$HOME/.msmtprc")" = 600 ] && ok "msmtprc mode 600" || fail "msmtprc mode != 600"
+assert_exists "$HOME/.cache/mutt/bodies" "cache bodies dir created (headers is a neomutt-managed file, not a dir)"
+"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "second install failed"
+if find "$MUTT" -name '*.bak.*' | grep -q .; then
+    fail "second install created backups (not idempotent)"
+else
+    ok "second install: no clobber/backups"
+fi
+
+say "A4: add generic account (non-interactive)"
+MA add --id demo --realname "Demo User" --email demo@example.com \
+    --imap-host imap.example.com --imap-user demo \
+    --smtp-host smtp.example.com --smtp-user demo \
+    --store-pass --yes </dev/null >/dev/null 2>&1 || fail "add demo failed"
+assert_exists "$MUTT/accounts.d/demo.account" "registry written"
+assert_exists "$MUTT/accounts/demo.muttrc" "local muttrc generated"
+assert_exists "$MUTT/accounts/demo-imap.muttrc" "imap muttrc generated"
+assert_exists "$HOME/Mail/demo/Inbox/cur" "Maildir tree created"
+assert_contains "$HOME/.mbsyncrc" 'TLSType IMAPS' "mbsyncrc uses TLSType (not SSLType)"
+assert_not_contains "$HOME/.mbsyncrc" 'SSLType' "no SSLType typo"
+assert_contains "$HOME/.mbsyncrc" 'IMAPAccount demo' "mbsync account block"
+assert_contains "$HOME/.msmtprc" 'account        demo' "msmtp account block"
+assert_contains "$MUTT/muttrc" '<F1>' "F1 local macro allocated"
+assert_contains "$MUTT/muttrc" '<F2>' "F2 imap macro allocated (pair)"
+assert_not_contains "$MUTT/muttrc" '<F5> "<enter-command>source' "F5 not allocated to an account"
+assert_contains "$MUTT/muttrc" 'source ~/.config/mutt/accounts/demo.muttrc' "default account sourced"
+assert_contains "$MUTT/virtual-mailboxes.muttrc" 'path:demo/\*\*' "virtual mailbox for demo"
+assert_contains "$PASS_LOG" 'pass insert -f email/imap.imap.example.com/demo' "pass insert called"
+TERM=dumb neomutt -n -F "$MUTT/muttrc" -D >/dev/null 2>&1 \
+    && ok "neomutt parses generated config" || fail "neomutt -D failed on generated config"
+
+say "A5: duplicates / invalid values rejected, nothing written"
+MA add --id demo --realname X --email x@example.com --imap-host imap.example.com \
+    --smtp-host smtp.example.com --yes </dev/null >/dev/null 2>&1
+assert_rc 1 "$?" "duplicate id rejected"
+MA add --id badport --realname X --email x@example.com --imap-host imap.example.com \
+    --imap-port nope --smtp-host smtp.example.com --yes </dev/null >/dev/null 2>&1
+assert_rc 1 "$?" "invalid port rejected"
+assert_not_exists "$MUTT/accounts.d/badport.account" "invalid add wrote no registry"
+MA add --id clash --realname X --email x@example.com --imap-host imap.example.com \
+    --smtp-host smtp.example.com --fkey-local 1 --yes </dev/null >/dev/null 2>&1
+assert_rc 1 "$?" "F-key collision rejected"
+
+say "A6: Gmail preset (channels style, X-GM-RAW, next F-key pair)"
+MA add --id gws --realname "G User" --email gws@office.example.com \
+    --imap-host imap.gmail.com --imap-user gws@office.example.com \
+    --smtp-host smtp.gmail.com --yes --no-store-pass </dev/null >/dev/null 2>&1 \
+    || fail "add gws failed"
+assert_contains "$HOME/.mbsyncrc" 'Channel gws-inbox' "gmail per-folder channel"
+assert_contains "$HOME/.mbsyncrc" 'Group gws gws-inbox' "gmail Group line"
+assert_contains "$HOME/.mbsyncrc" '"\[Gmail\]/Sent Mail"' "gmail far folder mapping"
+assert_contains "$MUTT/accounts/gws-imap.muttrc" 'X-GM-RAW' "gmail search macro"
+assert_contains "$MUTT/muttrc" '<F3>' "next pair: F3 local"
+assert_contains "$MUTT/muttrc" '<F4>' "next pair: F4 imap"
+
+say "A7: plaintext mode + secret redaction"
+MA add --id plain1 --realname "Plain User" --email plain1@example.net \
+    --imap-host imap.example.net --imap-user plain1 \
+    --smtp-host smtp.example.net --smtp-user plain1 \
+    --pass-mode plain --imap-pass secret-imap-pw --smtp-pass secret-smtp-pw \
+    --yes </dev/null >/dev/null 2>&1 || fail "add plain1 failed"
+[ "$(stat -c %a "$MUTT/accounts.d/plain1.account")" = 600 ] \
+    && ok "plain registry mode 600" || fail "plain registry not 600"
+[ "$(stat -c %a "$MUTT/accounts/plain1-imap.muttrc")" = 600 ] \
+    && ok "plain generated file mode 600" || fail "plain generated file not 600"
+show_out="$(MA show plain1)"
+case "$show_out" in
+    *secret-imap-pw*|*secret-smtp-pw*) fail "show leaked a plaintext password" ;;
+    *) ok "show redacts plaintext passwords" ;;
+esac
+
+say "A8: edit via \$EDITOR (valid + invalid)"
+cat > "$BASE/editor-ok.sh" <<'EOF'
+#!/usr/bin/env bash
+sed -i 's/imap\.example\.com/imap.example.org/' "$1"
+EOF
+cat > "$BASE/editor-bad.sh" <<'EOF'
+#!/usr/bin/env bash
+sed -i 's/^email = .*/email = not-an-email/' "$1"
+EOF
+chmod +x "$BASE/editor-ok.sh" "$BASE/editor-bad.sh"
+EDITOR="$BASE/editor-ok.sh" MA edit demo </dev/null >/dev/null 2>&1 || fail "edit demo failed"
+assert_contains "$HOME/.mbsyncrc" 'Host imap.example.org' "edit propagated to mbsyncrc"
+assert_not_exists "$MUTT/backups/nonexistent" "placeholder"
+[ -d "$MUTT/backups" ] && ok "backups directory created" || fail "no backups directory"
+EDITOR="$BASE/editor-bad.sh" MA edit demo </dev/null >/dev/null 2>&1
+assert_rc 1 "$?" "invalid edit rejected"
+assert_contains "$MUTT/accounts.d/demo.account" '^email = demo@example.com' "original registry untouched after bad edit"
+
+say "A9: delete (dry-run, then real; maildir + pass kept)"
+MA --dry-run --yes delete demo </dev/null >/dev/null 2>&1 || fail "dry-run delete failed"
+assert_exists "$MUTT/accounts.d/demo.account" "dry-run delete wrote nothing"
+MA delete demo --yes </dev/null >/dev/null 2>&1 || fail "delete demo failed"
+assert_not_exists "$MUTT/accounts.d/demo.account" "registry removed"
+assert_not_exists "$MUTT/accounts/demo.muttrc" "generated local file removed"
+assert_not_exists "$MUTT/accounts/demo-imap.muttrc" "generated imap file removed"
+assert_not_contains "$HOME/.mbsyncrc" 'IMAPAccount demo' "mbsync block removed"
+assert_not_contains "$MUTT/muttrc" 'accounts/demo.muttrc' "muttrc macros removed"
+assert_exists "$HOME/Mail/demo/Inbox/cur" "maildir KEPT on delete (no --purge-mail)"
+assert_contains "$MUTT/muttrc" 'source ~/.config/mutt/accounts/gws.muttrc' "default falls back to next account"
+MA list </dev/null | grep -q 'gws' && ok "list shows remaining accounts" || fail "list output wrong"
+
+say "A10: doctor on sandbox A"
+MA doctor </dev/null >/dev/null 2>&1
+rc=$?
+assert_rc 0 "$rc" "doctor clean on healthy sandbox (got rc=$rc)"
+
+say "A11: regenerate restores drifted generated files"
+printf '# tamper junk\n' >> "$MUTT/accounts/gws.muttrc"
+MA regenerate --yes </dev/null >/dev/null 2>&1 || fail "regenerate failed"
+assert_not_contains "$MUTT/accounts/gws.muttrc" 'tamper junk' "regenerate rewrote drifted file from registry"
+
+say "A12: re-running install.sh updates live config (backing up, then regenerating)"
+mkdir -p "$BASE/repo2"
+cp -a "$REPO/install.sh" "$REPO/bin" "$REPO/config" "$BASE/repo2/"
+printf '\n# template-update-marker\n' >> "$BASE/repo2/config/mutt/mailcap"
+printf '\n# template-update-marker\n' >> "$BASE/repo2/config/mutt/muttrc"
+"$BASE/repo2/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "re-run install failed"
+assert_contains "$MUTT/mailcap" 'template-update-marker' "live mailcap updated to new template"
+assert_contains "$MUTT/muttrc" 'template-update-marker' "live muttrc base updated to new template"
+assert_contains "$MUTT/muttrc" '>>> omamutt accounts >>>' "managed markers intact after template replace"
+assert_contains "$MUTT/muttrc" 'accounts/gws.muttrc' "managed block re-rendered after update (gws macros survive)"
+assert_contains "$MUTT/virtual-mailboxes.muttrc" 'path:gws/\*\*' "virtual mailboxes re-rendered after seed replace"
+mbak="$(ls "$MUTT"/mailcap.bak.* 2>/dev/null | head -1)"
+[ -n "$mbak" ] && ok "previous mailcap backed up ($mbak)" || fail "no mailcap backup created on update"
+assert_not_contains "$mbak" 'template-update-marker' "mailcap backup holds previous version"
+ls "$MUTT"/muttrc.bak.* >/dev/null 2>&1 && ok "previous muttrc backed up" || fail "no muttrc backup created on update"
+TERM=dumb neomutt -n -F "$MUTT/muttrc" -D >/dev/null 2>&1 \
+    && ok "neomutt parses after update-install" || fail "neomutt parse failed after update-install"
+
+# ══ B. migration of legacy hand-written config ══════════════════════════════
+
+say "B: sandbox home with legacy config"
+setup_home "$BASE/homeB"
+MUTT="$HOME/.config/mutt"
+"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install B failed"
+# overwrite with a legacy (unmarked) layout resembling the original setup:
+# mutt id "office" but mbsync account "office-mail", Gmail channels,
+# record=+Archives, extra Cases folder, no msmtprc at all.
+rm -f "$HOME/.msmtprc" "$MUTT/muttrc"
+cat > "$MUTT/muttrc" <<'EOF'
+set mbox_type = Maildir
+source ~/.config/mutt/colors.muttrc
+macro index <F1> "<enter-command>source ~/.config/mutt/accounts/home.muttrc<enter><change-folder>~/Mail/home/Inbox<enter>" "Home account (local)"
+macro index <F2> "<enter-command>source ~/.config/mutt/accounts/office.muttrc<enter><change-folder>~/Mail/office-mail/Inbox<enter>" "Office account (local)"
+macro index <F3> "<enter-command>source ~/.config/mutt/accounts/home-imap.muttrc<enter><change-folder>=INBOX<enter>" "Home account (IMAP)"
+macro index <F4> "<enter-command>source ~/.config/mutt/accounts/office-imap.muttrc<enter><change-folder>=INBOX<enter>" "Office account (IMAP)"
+macro pager <F1> "<enter-command>source ~/.config/mutt/accounts/home.muttrc<enter><change-folder>~/Mail/home/Inbox<enter>" "Home account (local)"
+macro pager <F2> "<enter-command>source ~/.config/mutt/accounts/office.muttrc<enter><change-folder>~/Mail/office-mail/Inbox<enter>" "Office account (local)"
+macro pager <F3> "<enter-command>source ~/.config/mutt/accounts/home-imap.muttrc<enter><change-folder>=INBOX<enter>" "Home account (IMAP)"
+macro pager <F4> "<enter-command>source ~/.config/mutt/accounts/office-imap.muttrc<enter><change-folder>=INBOX<enter>" "Office account (IMAP)"
+sidebar_pin imaps://imap.example.com/INBOX
+sidebar_pin imaps://imap.gmail.com/INBOX
+source ~/.config/mutt/accounts/home.muttrc
+EOF
+cat > "$MUTT/accounts/home.muttrc" <<'EOF'
+set realname   = "Alice Example"
+set from       = "alice@example.com"
+set use_from   = yes
+set mbox_type  = Maildir
+set folder     = ~/Mail/home
+set spoolfile  = +Inbox
+set mbox       = +Inbox
+set record     = +Sent
+set postponed  = +Drafts
+set trash      = ~/Mail/home/Trash
+set sendmail   = "/usr/bin/msmtp -a home"
+unmailboxes *
+mailboxes `~/.config/mutt/scripts/list-mailboxes ~/Mail/home`
+macro index,pager gi "<change-folder>+Inbox<enter>"    "Go to Inbox"
+macro index,pager gd "<change-folder>+Drafts<enter>"   "Go to Drafts"
+macro index,pager gs "<change-folder>+Junk<enter>"     "Go to Junk/Spam"
+macro index,pager gt "<change-folder>+Trash<enter>"    "Go to Trash"
+macro index,pager ga "<change-folder>+Archives<enter>"  "Go to Archive"
+macro index,pager gS "<change-folder>+Sent<enter>"     "Go to Sent"
+source ~/.config/mutt/virtual-mailboxes.muttrc
+EOF
+cat > "$MUTT/accounts/home-imap.muttrc" <<'EOF'
+set realname   = "Alice Example"
+set from       = "alice@example.com"
+set folder     = imaps://imap.example.com/
+set spoolfile  = +INBOX
+set record     = +Sent
+set postponed  = +Drafts
+set trash      = imaps://imap.example.com/Trash
+set imap_user = alice
+set imap_pass = "`pass email/imap.example.com/alice | head -1`"
+macro index,pager gi "<change-folder>=INBOX<enter>"    "Go to Inbox"
+macro index,pager gd "<change-folder>=Drafts<enter>"   "Go to Drafts"
+macro index,pager gs "<change-folder>=Junk<enter>"     "Go to Junk/Spam"
+macro index,pager gt "<change-folder>=Trash<enter>"    "Go to Trash"
+macro index,pager ga "<change-folder>=Archives<enter>" "Go to Archive"
+macro index,pager gS "<change-folder>=Sent<enter>"     "Go to Sent"
+EOF
+cat > "$MUTT/accounts/office.muttrc" <<'EOF'
+set realname   = "Alice Example"
+set from       = "alice@office.example.com"
+set mbox_type  = Maildir
+set folder     = ~/Mail/office-mail
+set spoolfile  = +Inbox
+set record     = +Archives
+set postponed  = +Drafts
+set trash      = ~/Mail/office-mail/Trash
+set sendmail   = "/usr/bin/msmtp -a office"
+unmailboxes *
+mailboxes `~/.config/mutt/scripts/list-mailboxes ~/Mail/office-mail`
+macro index,pager gi "<change-folder>+Inbox<enter>"    "Go to Inbox"
+macro index,pager gt "<change-folder>+Trash<enter>"    "Go to Trash"
+macro index,pager ga "<change-folder>+Archives<enter>" "Go to Archives"
+macro index,pager gC "<change-folder>+Cases<enter>"      "Go to Cases"
+source ~/.config/mutt/virtual-mailboxes.muttrc
+EOF
+cat > "$MUTT/accounts/office-imap.muttrc" <<'EOF'
+set realname   = "Alice Example"
+set from       = "alice@office.example.com"
+set folder     = imaps://imap.gmail.com/
+set spoolfile  = +INBOX
+set record     = +[Gmail]/Sent\ Mail
+set postponed  = +[Gmail]/Drafts
+set trash      = imaps://imap.gmail.com/[Gmail]/Trash
+set imap_user = alice@office.example.com
+set imap_pass = "`pass email/imap.gmail.com/alice@office.example.com | head -1`"
+macro index,pager gi "<change-folder>=INBOX<enter>"    "Go to Inbox"
+macro index,pager gd "<change-folder>=[Gmail]/Drafts<enter>"   "Go to Drafts"
+macro index,pager gs "<change-folder>=[Gmail]/Spam<enter>"     "Go to Spam"
+macro index,pager gt "<change-folder>=[Gmail]/Trash<enter>"    "Go to Trash"
+macro index,pager ga "<change-folder>=Archives<enter>" "Go to Archives"
+macro index,pager gS "<change-folder>=[Gmail]/Sent Mail<enter>" "Go to Sent"
+macro index,pager gC "<change-folder>=Cases<enter>"      "Go to Cases"
+macro index,pager \Cf "<change-folder>=[Gmail]/All Mail<enter><limit>=/ " "Gmail search"
+EOF
+cat > "$HOME/.mbsyncrc" <<EOF
+# Generated by scripts/setup-mail-accounts.py — do not commit.
+Create Both
+Expunge Both
+
+IMAPAccount office-mail
+Host imap.gmail.com
+Port 993
+User alice@office.example.com
+PassCmd "pass show 'email/imap.gmail.com/alice@office.example.com'"
+TLSType IMAPS
+AuthMechs LOGIN
+PipelineDepth 1
+
+IMAPStore office-mail-remote
+Account office-mail
+
+MaildirStore office-mail-local
+Path $HOME/Mail/office-mail/
+Inbox $HOME/Mail/office-mail/Inbox
+SubFolders Verbatim
+
+Channel office-mail-inbox
+Far :office-mail-remote:INBOX
+Near :office-mail-local:Inbox
+Create Both
+Expunge Both
+
+Channel office-mail-sent
+Far :office-mail-remote:"[Gmail]/Sent Mail"
+Near :office-mail-local:"Sent Mail"
+Create Both
+Expunge Both
+
+Channel office-mail-refile
+Far :office-mail-remote:"[Gmail]/All Mail"
+Near :office-mail-local:Archives
+Create Both
+Expunge Both
+
+Group office-mail office-mail-inbox office-mail-sent office-mail-refile
+
+IMAPAccount home
+Host imap.example.com
+Port 993
+User alice
+PassCmd "pass show 'email/imap.example.com/alice'"
+TLSType IMAPS
+AuthMechs LOGIN
+
+IMAPStore home-remote
+Account home
+
+MaildirStore home-local
+Path $HOME/Mail/home/
+Inbox $HOME/Mail/home/Inbox
+SubFolders Verbatim
+
+Channel home
+Far :home-remote:
+Near :home-local:
+Patterns *
+Create Both
+Expunge Both
+EOF
+
+say "B1: migrate"
+MA migrate --yes </dev/null >/dev/null 2>&1 || fail "migrate failed"
+assert_exists "$MUTT/accounts.d/home.account" "home registry seeded"
+assert_exists "$MUTT/accounts.d/office.account" "office registry seeded (not a bogus 3rd account)"
+assert_not_exists "$MUTT/accounts.d/office-mail.account" "no duplicate office-mail registry"
+assert_contains "$MUTT/accounts.d/office.account" '^mbsync_id = office-mail' "office keeps its mbsync name (sync state preserved)"
+assert_contains "$MUTT/accounts.d/office.account" '^local_record = Archives' "office local_record=Archives preserved"
+assert_contains "$MUTT/accounts.d/office.account" '^extra_folders = Cases' "office Cases extra folder preserved"
+assert_contains "$MUTT/accounts.d/office.account" '^sync_style = channels' "office channels style detected"
+assert_contains "$MUTT/accounts.d/office.account" 'smtp_verified = no' "missing msmtprc -> SMTP flagged unverified"
+assert_contains "$MUTT/accounts.d/office.account" '^imap_pipeline_depth = 1' "PipelineDepth preserved in registry"
+assert_contains "$HOME/.mbsyncrc" '^PipelineDepth 1' "PipelineDepth regenerated into mbsyncrc"
+n_reg="$(ls "$MUTT/accounts.d/"*.account | wc -l)"
+[ "$n_reg" = 2 ] && ok "exactly 2 registries (no bogus -imap-suffix accounts)" \
+    || fail "registry count = $n_reg (want 2): $(ls "$MUTT/accounts.d")"
+assert_contains "$MUTT/accounts.d/home.account" '^fkey_local = 1' "home F1 local preserved"
+assert_contains "$MUTT/accounts.d/home.account" '^fkey_imap = 3' "home F3 imap preserved"
+assert_contains "$MUTT/accounts.d/office.account" '^fkey_local = 2' "office F2 local preserved"
+assert_contains "$MUTT/accounts.d/office.account" '^fkey_imap = 4' "office F4 imap preserved"
+assert_contains "$MUTT/accounts.d/home.account" '^notmuch_path = home' "home notmuch_path"
+assert_contains "$MUTT/accounts.d/office.account" '^notmuch_path = office-mail' "office notmuch_path from maildir basename"
+n_imap="$(grep -c '^IMAPAccount office-mail' "$HOME/.mbsyncrc")"
+[ "$n_imap" = 1 ] && ok "mbsyncrc: single office-mail block (legacy stripped, managed inserted)" \
+    || fail "mbsyncrc office-mail blocks = $n_imap (want 1)"
+assert_contains "$HOME/.mbsyncrc" '>>> omamutt accounts >>>' "mbsyncrc managed markers present"
+assert_contains "$MUTT/muttrc" '<F1>' "F-keys preserved after migration"
+assert_contains "$MUTT/muttrc" 'source ~/.config/mutt/accounts/home.muttrc' "default (home) preserved"
+TERM=dumb neomutt -n -F "$MUTT/muttrc" -D >/dev/null 2>&1 \
+    && ok "neomutt parses migrated config" || fail "neomutt -D failed after migration"
+MA doctor </dev/null 2>/tmp/opencode/omamutt-doctorB.txt >/dev/null
+rc=$?
+[ "$rc" = 0 ] && ok "doctor clean after migration" \
+    || fail "doctor rc=$rc after migration (see /tmp/opencode/omamutt-doctorB.txt)"
+
+# ══ C. unmanaged legacy config: backup + auto-migrate / --keep-config ═══════
+
+write_legacy() { # uses $MUTT
+    cat > "$MUTT/muttrc" <<'EOF'
+set mbox_type = Maildir
+macro index <F1> "<enter-command>source ~/.config/mutt/accounts/legacy.muttrc<enter><change-folder>~/Mail/legacy/Inbox<enter>" "Legacy account (local)"
+macro index <F2> "<enter-command>source ~/.config/mutt/accounts/legacy-imap.muttrc<enter><change-folder>=INBOX<enter>" "Legacy account (IMAP)"
+source ~/.config/mutt/accounts/legacy.muttrc
+EOF
+    cat > "$MUTT/accounts/legacy.muttrc" <<'EOF'
+set realname = "Legacy User"
+set from = "legacy@example.com"
+set folder = ~/Mail/legacy
+set spoolfile = +Inbox
+set record = +Sent
+set postponed = +Drafts
+set trash = ~/Mail/legacy/Trash
+set sendmail = "/usr/bin/msmtp -a legacy"
+macro index,pager gi "<change-folder>+Inbox<enter>" "Go to Inbox"
+EOF
+    cat > "$MUTT/accounts/legacy-imap.muttrc" <<'EOF'
+set realname = "Legacy User"
+set from = "legacy@example.com"
+set folder = imaps://imap.example.com/
+set spoolfile = +INBOX
+set record = +Sent
+set postponed = +Drafts
+set trash = imaps://imap.example.com/Trash
+set imap_user = legacy
+set imap_pass = "`pass email/imap.example.com/legacy | head -1`"
+macro index,pager gi "<change-folder>=INBOX<enter>" "Go to Inbox"
+EOF
+}
+
+say "C: re-run over unmanaged legacy config backs it up and adopts it"
+setup_home "$BASE/homeC"
+MUTT="$HOME/.config/mutt"
+"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install C failed"
+write_legacy
+cp "$MUTT/muttrc" "$BASE/legacy-muttrc.before"
+"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "re-run install over legacy failed"
+cbak="$(ls "$MUTT"/muttrc.bak.* 2>/dev/null | head -1)"
+[ -n "$cbak" ] && ok "unmanaged muttrc backed up before replace ($cbak)" \
+    || fail "no backup of unmanaged muttrc"
+cmp -s "$cbak" "$BASE/legacy-muttrc.before" \
+    && ok "backup is the original unmanaged muttrc" || fail "muttrc backup content mismatch"
+assert_exists "$MUTT/accounts.d/legacy.account" "legacy account auto-migrated into a registry"
+assert_contains "$MUTT/muttrc" '>>> omamutt accounts >>>' "managed block present after auto-migrate"
+assert_contains "$MUTT/muttrc" 'accounts/legacy.muttrc' "legacy account reachable after auto-migrate"
+TERM=dumb neomutt -n -F "$MUTT/muttrc" -D >/dev/null 2>&1 \
+    && ok "neomutt parses after legacy auto-migrate" || fail "neomutt parse failed after auto-migrate"
+
+say "C2: --keep-config leaves unmanaged config untouched"
+setup_home "$BASE/homeD"
+MUTT="$HOME/.config/mutt"
+"$REPO/install.sh" --no-packages --yes >/dev/null 2>&1 || fail "install D failed"
+write_legacy
+cp "$MUTT/muttrc" "$BASE/legacy-muttrc.beforeD"
+"$REPO/install.sh" --no-packages --yes --keep-config >/dev/null 2>&1 || fail "keep-config re-run failed"
+cmp -s "$MUTT/muttrc" "$BASE/legacy-muttrc.beforeD" \
+    && ok "muttrc untouched under --keep-config" || fail "muttrc modified despite --keep-config"
+if ls "$MUTT"/muttrc.bak.* >/dev/null 2>&1; then
+    fail "backup created despite --keep-config"
+else
+    ok "no backup taken under --keep-config (nothing overwritten)"
+fi
+if ls "$MUTT/accounts.d/"*.account >/dev/null 2>&1; then
+    fail "auto-migrate ran despite --keep-config"
+else
+    ok "no auto-migrate under --keep-config"
+fi
+
+say ""
+if [ "$FAILURES" -ne 0 ]; then
+    echo "FAILED with $FAILURES failure(s); sandbox: $BASE" >&2
+    exit 1
+fi
+echo "ALL TESTS PASSED (sandbox: $BASE)"
+rm -rf "$BASE"

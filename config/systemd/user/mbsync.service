@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync mail with mbsync and reindex with notmuch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/usr/bin/mbsync -a && /usr/bin/notmuch new --quiet'

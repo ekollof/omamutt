@@ -1,0 +1,186 @@
+# ~/.config/mutt/muttrc
+# Main NeoMutt configuration
+
+# ============================================================
+# Paths
+# ============================================================
+set header_cache     = ~/.cache/mutt/headers
+set message_cachedir = ~/.cache/mutt/bodies
+set certificate_file = ~/.config/mutt/certificates
+set mailcap_path     = ~/.config/mutt/mailcap
+auto_view text/html
+alternative_order text/plain text/enriched text/html
+set tmpdir           = /tmp
+
+# ============================================================
+# Sidebar
+# ============================================================
+set sidebar_visible        = yes
+set sidebar_width          = 30
+set sidebar_short_path     = yes
+set sidebar_delim_chars    = "/"
+set sidebar_folder_indent  = yes
+set sidebar_indent_string  = "  "
+set sidebar_format         = "%D%?F? [%F]?%* %?S?%?N?%N/?%S?"
+set sidebar_new_mail_only  = yes
+set sidebar_next_new_wrap  = yes
+
+# ============================================================
+# Basic UI
+# ============================================================
+set mbox_type        = Maildir
+set timeout          = 3
+set mail_check       = 60
+set mail_check_stats = yes
+set mail_check_stats_interval = 60
+set new_mail_command = "notify-send -i mail-unread 'New mail' '%n new message(s) in %f'"
+set wait_key         = no
+set delete           = yes
+set resolve          = no
+set quit             = yes
+set mark_old         = no
+set beep_new         = yes
+set pipe_decode      = yes
+set thorough_search  = yes
+set menu_scroll      = yes
+set pager_index_lines = 10
+set pager_context    = 3
+set pager_stop       = yes
+set tilde            = yes
+set sort             = threads
+set sort_aux         = reverse-last-date-received
+set uncollapse_jump  = yes
+set collapse_unread  = no
+
+# Index format
+set index_format     = "%4C %Z %[%b %d] %-15.15L (%?l?%4l&%4c?) %s"
+
+# ============================================================
+# Headers display
+# ============================================================
+ignore *
+unignore from: to: cc: bcc: date: subject: reply-to:
+unhdr_order *
+hdr_order from: to: cc: bcc: date: subject: reply-to:
+
+# ============================================================
+# Compose
+# ============================================================
+set editor           = "nvim +/^$"
+set edit_headers     = yes
+set charset          = utf-8
+set send_charset     = "us-ascii:utf-8"
+set forward_decode   = yes
+set attribution      = "On %d, %n wrote:"
+set reply_to         = yes
+set reverse_name     = yes
+set include          = yes
+set forward_quote    = yes
+
+# ============================================================
+# View message source in neovim
+# ============================================================
+macro index,pager \ce "<pipe-message>nvim -c 'set ft=mail' -R -<enter>" "View raw message source in neovim"
+
+# ============================================================
+# Colors - terminal palette names (theme-following, no regeneration)
+# ============================================================
+# ~/.config/mutt/colors.muttrc uses palette NAMES (red, green, white,
+# brightblack, ...) plus `default`. Omarchy themes the terminal palette
+# itself, so mutt follows stock themes and Dynamic Wallpapers
+# automatically — no template, no hook, no \cl needed after a switch.
+# `default` backgrounds keep terminal transparency; highlight bars are
+# inverse video (readable on dark and light themes alike).
+source ~/.config/mutt/colors.muttrc
+
+# ============================================================
+# Notmuch
+# ============================================================
+set nm_default_url   = `echo "notmuch://$HOME/Mail"`
+set nm_open_timeout  = 5
+set nm_record_tags   = "-inbox sent"
+set nm_unread_tag    = unread
+set nm_flagged_tag   = flagged
+set virtual_spoolfile = no
+
+# ============================================================
+# Key bindings - General
+# ============================================================
+bind index,pager    g   noop
+bind index          gg  first-entry
+bind index          G   last-entry
+bind pager          gg  top
+bind pager          G   bottom
+bind pager          k   previous-line
+bind pager          j   next-line
+bind index          j   next-entry
+bind index          k   previous-entry
+bind index          \Cd half-down
+bind index          \Cu half-up
+bind pager          \Cd half-down
+bind pager          \Cu half-up
+
+# Sidebar navigation
+bind index,pager    \Cp      sidebar-prev
+bind index,pager    \Cn      sidebar-next
+bind index,pager    \Co      sidebar-open
+bind index,pager    \Cb      sidebar-toggle-visible
+macro index,pager   B        "<enter-command>toggle sidebar_new_mail_only<enter>" "Toggle new-mail-only sidebar"
+bind index,pager    \Cf      sidebar-next-new
+bind index,pager    \Cv      sidebar-prev-new
+bind index,pager    <C-Up>   sidebar-prev
+bind index,pager    <C-Down> sidebar-next
+bind index,pager    <C-Right> sidebar-open
+
+# ============================================================
+# Key bindings - Account switching (managed by mutt-account)
+#   Edit accounts with ~/.config/mutt/scripts/mutt-account
+#   (add / edit / delete / list), NOT by hand here.
+#   F5 is reserved for mail sync (see below).
+# ============================================================
+# >>> omamutt accounts >>>
+# (no accounts yet — run: mutt-account add)
+# <<< omamutt accounts <<<
+
+# ============================================================
+# Key bindings - Sync mail
+# ============================================================
+bind  index,pager   $           noop
+bind  index,pager   <tab>       sync-mailbox
+macro index         S           "<shell-escape>mbsync -a && notmuch new<enter><refresh>" "Sync mail and update notmuch index"
+macro index         <F5>        "<shell-escape>mbsync -a && notmuch new<enter><refresh>" "Sync mail and update notmuch index"
+
+# ============================================================
+# Key bindings - Misc
+# ============================================================
+bind index,pager    \Cr noop
+macro index,pager   \Cr "<enter-command>exec search-reverse<enter>" "Search reverse"
+bind index          <space> collapse-thread
+macro index,pager   U "<pipe-message>urlscan<enter>" "Extract and open URLs"
+macro index,pager   V "<save-message>/tmp/neomutt-html<enter><shell-escape>~/.config/mutt/scripts/view-html /tmp/neomutt-html<enter>" "View HTML mail with inline images"
+macro index,pager   gB "<enter-command>unset pipe_decode<enter><pipe-message>~/.config/mutt/scripts/view-html --browser<enter><enter-command>set pipe_decode<enter>" "Open HTML mail in browser"
+macro index         \Cu "<limit>~(~U)<enter>" "Show threads with unread messages"
+macro index         \Ca "<limit>~A<enter>" "Show all messages"
+macro index         M   "<tag-pattern>~U<enter><tag-prefix-cond><clear-flag>N<untag-pattern>.<enter>" "Mark all messages as read"
+macro index         \Cs "<limit>~F<enter>" "Show only flagged messages"
+
+# Redraw the screen (colors track the terminal palette live, so no
+# re-sourcing is needed after a theme or wallpaper change)
+macro index,pager \cl "<redraw-screen>" "Redraw screen"
+
+# Reply bindings
+# r  = reply to sender (default, kept explicit for clarity)
+# R  = reply to all (group reply)
+# gl = reply to mailing list only (List-Post header)
+bind index,pager    r   reply
+bind index,pager    R   group-reply
+bind index,pager    gl  list-reply
+
+# Notmuch search - prompt for a query and open results as virtual mailbox
+macro index,pager \Cf "<vfolder-from-query>" "Search mail with notmuch"
+
+# ============================================================
+# Pinned IMAP sidebar entries + default account on startup live
+# inside the managed block above ("omamutt accounts"); they are
+# regenerated whenever an account is added, edited or deleted.
+# ============================================================

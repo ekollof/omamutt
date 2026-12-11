@@ -1,0 +1,28 @@
+# ~/.config/mutt/mailcap
+# Mailcap for NeoMutt - defines how to handle various MIME types
+
+# HTML mail - elinks for inline display (better tables/entities/quotes than
+# w3m, appends a Visible-links list with real destinations). -force-html is
+# needed: neomutt's temp files have no .html extension.
+# Old w3m invocation kept as fallback:
+# text/html;  w3m -I %{charset} -T text/html; copiousoutput
+text/html;  elinks -dump -dump-width 80 -force-html -no-numbering %s; copiousoutput
+
+# PDF
+application/pdf; xdg-open %s; needsterminal=no
+# Fallback for terminal:
+# application/pdf; pdftotext -layout %s -; copiousoutput
+
+# Images - render in terminal using chafa (Kitty Graphics Protocol)
+image/*; chafa --format kitty %s; copiousoutput
+
+# Audio/Video
+audio/*; xdg-open %s; needsterminal=no
+video/*; xdg-open %s; needsterminal=no
+
+# Office documents
+application/msword;                  xdg-open %s; needsterminal=no
+application/vnd.ms-excel;            xdg-open %s; needsterminal=no
+application/vnd.ms-powerpoint;       xdg-open %s; needsterminal=no
+application/vnd.openxmlformats*;     xdg-open %s; needsterminal=no
+application/vnd.oasis.opendocument*; xdg-open %s; needsterminal=no

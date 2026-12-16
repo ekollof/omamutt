@@ -336,7 +336,7 @@ path=$HOME/Mail
 #other_email=
 
 [new]
-ignore=.uidvalidity;.mbsyncstate;.mbsyncstate.lock;.mbsyncstate.journal;
+ignore=.uidvalidity;.mbsyncstate;.mbsyncstate.lock;.mbsyncstate.journal;.nnmaildir
 
 [maildir]
 synchronize_flags=true
